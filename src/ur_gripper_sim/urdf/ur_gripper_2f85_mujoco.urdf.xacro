@@ -122,7 +122,7 @@
        that an unconditional declaration here would run after, and reset, any override a
        composing file made before its <xacro:include> of this file). -->
 
-  <xacro:macro name="ur_gripper_2f85_mujoco_extras" params="tf_prefix mujoco_model_path headless">
+  <xacro:macro name="ur_gripper_2f85_mujoco_extras" params="tf_prefix mujoco_model_path headless sim_speed_factor:=''">
 
   <!-- MJCF actuators / mimic-joint equality constraints / FT sensor. Copied verbatim into
        the generated MJCF by make_mjcf_from_robot_description.py; stripped out (like
@@ -360,6 +360,12 @@
         <param name="mujoco_model">${mujoco_model_path}</param>
       </xacro:unless>
       <param name="headless">${headless}</param>
+      <!-- Optional real-time factor (e.g. 0.25 = quarter speed). Unset = mujoco_ros2_control's
+           default. Lets slow offscreen camera rendering (software GL in a headless container)
+           keep up with sim time; recorded data is sim-time stamped, so it is unaffected. -->
+      <xacro:unless value="${sim_speed_factor == ''}">
+        <param name="sim_speed_factor">${sim_speed_factor}</param>
+      </xacro:unless>
       <!-- Loads the "home" <key> above (qpos AND ctrl together) before the first physics
            step, so the position actuators never see a large initial error against a
            default-zero ctrl - see that keyframe's own comment for the startup-fall bug this

@@ -38,10 +38,15 @@ class StampClock:
             return self._t
 
     def wait_until(self, t_sim, wall_timeout=10.0):
+        """Block until sim time reaches t_sim. Raises only if sim time makes NO progress for
+        wall_timeout wall seconds (a stalled/dead sim) - not if the whole wait takes longer, which
+        is normal when the sim runs slower than real time (e.g. sim_speed_factor:=0.25)."""
         with self._cond:
-            ok = self._cond.wait_for(lambda: self._t is not None and self._t >= t_sim, timeout=wall_timeout)
-        if not ok:
-            raise TimeoutError(f"sim time stuck at {self._t} waiting for {t_sim} - is the sim running?")
+            while self._t is None or self._t < t_sim:
+                last = self._t
+                if not self._cond.wait_for(lambda: self._t is not None and (self._t >= t_sim or self._t != last),
+                                           timeout=wall_timeout):
+                    raise TimeoutError(f"sim time stuck at {self._t} waiting for {t_sim} - is the sim running?")
 
 
 class SimNode:

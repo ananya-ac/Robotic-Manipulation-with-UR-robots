@@ -15,7 +15,8 @@ Protocol (ZMQ REQ/REP on localhost, pickled dicts - local and trusted only):
   {"cmd": "info"}               -> {"n_obs_steps", "n_action_steps", "horizon", "obs_dim", "action_dim",
                                     "obs_keys", "inputs", "inference_steps", "ckpt"}
   {"cmd": "reset"}              -> {"ok": True}   start of episode: clears recurrent state (LSTM-GMM)
-  {"cmd": "act", "obs": ...}    -> {"action": (Ta, action_dim) float32, "latency_s": float}
+  {"cmd": "act", "obs": ...}    -> {"action": (Ta, action_dim) float32, "latency_s": float,
+                                    "action_pred": (Tp - To + 1, action_dim) float32 (diffusion policies)}
     low-dim checkpoints: "obs" = (To, obs_dim) float32; info["obs_keys"] / ["inputs"] are None
     image checkpoints (cfg has shape_meta; stack_wrist_image / _context_image / depth variants):
       info["obs_keys"] = the checkpoint's keys ({key: {"shape", "type"}}); info["inputs"] = the RAW
@@ -27,8 +28,10 @@ Protocol (ZMQ REQ/REP on localhost, pickled dicts - local and trusted only):
       The server builds the checkpoint's keys from them exactly as stack_image_dataset does
       (wrist_rgbd = RGB + depth stacked; depth via stack_dp.depth.depth_unit). info["obs_dim"] is None.
 "action" is the policy's executable slice (predictions To-1 .. To-1+Ta, un-normalized), i.e.
-exactly what the paper executes before re-planning. Works for both the diffusion policy (To=2, Ta=8)
-and the LSTM-GMM baseline (To=1, Ta=1, stateful - hence "reset").
+exactly what the paper executes before re-planning. "action_pred" continues it to the end of the
+prediction horizon (its first Ta rows equal "action"); evaluate --latency-comp uses the extra rows to
+keep the arm moving while the next chunk is being inferred. Works for both the diffusion policy
+(To=2, Ta=8) and the LSTM-GMM baseline (To=1, Ta=1, stateful - hence "reset"; no "action_pred").
 """
 
 import argparse
@@ -215,7 +218,10 @@ def main():
         with torch.no_grad():
             out = policy.predict_action(batch)
         action = out["action"][0].cpu().numpy().astype(np.float32)
-        sock.send_pyobj({"action": action, "latency_s": time.perf_counter() - t0})
+        rep = {"action": action, "latency_s": time.perf_counter() - t0}
+        if "action_pred" in out:   # the full predicted horizon; from step To-1 on = "action" + the rest
+            rep["action_pred"] = out["action_pred"][0, To - 1:].cpu().numpy().astype(np.float32)
+        sock.send_pyobj(rep)
 
 
 if __name__ == "__main__":

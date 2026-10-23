@@ -55,6 +55,13 @@
        1280x720 centre-cropped to 4:3, the Diffusion Policy paper's real-world image pipeline
        (worlds/dp_station_mujoco.xml; robot_mujoco.launch.py and stack_bc.scene pick it per world). -->
   <xacro:arg name="camera_fovy" default="54.9"/>
+  <!-- false = keep the D435 body (same mass/geometry, so dynamics are unchanged) but drop the
+       rendered camera sensor: no <camera> in the MJCF and no CameraPlugin, so nothing needs an
+       OpenGL context. For fully headless runs (e.g. a container with no display) where only
+       state-based data is needed. -->
+  <xacro:arg name="camera_sensor" default="true"/>
+  <!-- Optional sim real-time factor passed to mujoco_ros2_control (empty = its default). -->
+  <xacro:arg name="sim_speed_factor" default=""/>
 
   <!-- wrist camera geometry, mounted on the UR tool flange (rigid regardless of gripper).
        Hardware-agnostic macro, identical to the Gazebo file's usage. Declared before
@@ -143,10 +150,15 @@
        fovy is MuJoCo's full VERTICAL fov in degrees, derived (not guessed) from the Gazebo
        sensor file's own sourced horizontal_fov=1.211259 rad at 640x480 (4:3):
        fovy = 2*atan(tan(hfov/2) * height/width) = 2*atan(tan(0.6056) * 0.75) ~= 54.9 deg. -->
-  <xacro:property name="extra_processed_inputs">
-    <camera site="$(arg tf_prefix)camera_color_toein_frame" name="$(arg tf_prefix)camera"
-            fovy="$(arg camera_fovy)" mode="fixed" resolution="640 480"/>
-  </xacro:property>
+  <xacro:if value="$(arg camera_sensor)">
+    <xacro:property name="extra_processed_inputs">
+      <camera site="$(arg tf_prefix)camera_color_toein_frame" name="$(arg tf_prefix)camera"
+              fovy="$(arg camera_fovy)" mode="fixed" resolution="640 480"/>
+    </xacro:property>
+  </xacro:if>
+  <xacro:unless value="$(arg camera_sensor)">
+    <xacro:property name="extra_processed_inputs"></xacro:property>
+  </xacro:unless>
 
   <!-- Camera's ros2_control <sensor> entry - merged into ur_gripper_2f85_mujoco.urdf.xacro's
        own <ros2_control> via its extra_ros2_control_sensors property. No state_interfaces:
@@ -160,26 +172,32 @@
        camera/depth/color/points; mujoco_ros2_control_plugins' CameraPlugin doesn't publish
        one) - filled by ur_camera_sim's depth_to_cloud.py, which robot_mujoco.launch.py starts
        (pointcloud:=true) and which publishes the same camera/depth/color/points topic. -->
-  <xacro:property name="extra_ros2_control_sensors">
-    <sensor name="$(arg tf_prefix)camera">
-      <param name="frame_name">$(arg tf_prefix)camera_color_toein_frame</param>
-      <!-- Absolute topic paths (leading /), not relative: the CameraPlugin publishes
-           relative topic names inside its OWN node namespace (mujoco_camera_plugin),
-           not at the root - confirmed live (relative names here produced
-           /mujoco_camera_plugin/camera/color/image_raw instead of the intended
-           /camera/color/image_raw, leaving camera_bridge.yaml's downstream-consumer
-           topic names, and rviz's camera_view.rviz config, subscribed to nothing).
-           mujoco_ros2_control_demos' own working example uses absolute paths for the
-           same reason. -->
-      <param name="info_topic">/camera/color/camera_info</param>
-      <param name="image_topic">/camera/color/image_raw</param>
-      <param name="depth_topic">/camera/depth/image_rect_raw</param>
-    </sensor>
-  </xacro:property>
+  <xacro:if value="$(arg camera_sensor)">
+    <xacro:property name="extra_ros2_control_sensors">
+      <sensor name="$(arg tf_prefix)camera">
+        <param name="frame_name">$(arg tf_prefix)camera_color_toein_frame</param>
+        <!-- Absolute topic paths (leading /), not relative: the CameraPlugin publishes
+             relative topic names inside its OWN node namespace (mujoco_camera_plugin),
+             not at the root - confirmed live (relative names here produced
+             /mujoco_camera_plugin/camera/color/image_raw instead of the intended
+             /camera/color/image_raw, leaving camera_bridge.yaml's downstream-consumer
+             topic names, and rviz's camera_view.rviz config, subscribed to nothing).
+             mujoco_ros2_control_demos' own working example uses absolute paths for the
+             same reason. -->
+        <param name="info_topic">/camera/color/camera_info</param>
+        <param name="image_topic">/camera/color/image_raw</param>
+        <param name="depth_topic">/camera/depth/image_rect_raw</param>
+      </sensor>
+    </xacro:property>
+  </xacro:if>
+  <xacro:unless value="$(arg camera_sensor)">
+    <xacro:property name="extra_ros2_control_sensors"></xacro:property>
+  </xacro:unless>
 
   <xacro:include filename="$(find ur_gripper_sim)/urdf/ur_gripper_2f85_mujoco.urdf.xacro"/>
 
   <xacro:ur_gripper_2f85_mujoco_extras tf_prefix="$(arg tf_prefix)"
-    mujoco_model_path="$(arg mujoco_model_path)" headless="$(arg headless)"/>
+    mujoco_model_path="$(arg mujoco_model_path)" headless="$(arg headless)"
+    sim_speed_factor="$(arg sim_speed_factor)"/>
 
 </robot>

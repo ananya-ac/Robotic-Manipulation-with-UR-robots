@@ -52,11 +52,28 @@ class EEExecutor:
         self.q_cmd = None             # last commanded arm configuration (IK seed)
         self.ee_cmd = None            # last commanded EE pose (4x4 world)
         self.width_cmd = None
+        self._sched = None            # last timed chunk: (abs sim times, joint configs), see send_chunk
 
     def sync(self, q_arm, ee):
         """Re-seed from the measured state (call after reset or any externally driven motion)."""
         self.q_cmd = np.asarray(q_arm, dtype=float).copy()
         self.ee_cmd = ee.copy()
+        self._sched = None
+
+    def commanded_at(self, t):
+        """(q, T) the last timed chunk commands at sim time t: JTC interpolates its positions-only
+        points linearly in joint space, so the same interpolation gives where the arm is being driven
+        right now. Before the first point: the chunk's start state; after the last: its end."""
+        times, qs = self._sched
+        if t <= times[0]:
+            q = qs[0]
+        elif t >= times[-1]:
+            q = qs[-1]
+        else:
+            k = int(np.searchsorted(times, t)) - 1
+            s = (t - times[k]) / (times[k + 1] - times[k])
+            q = (1 - s) * qs[k] + s * qs[k + 1]
+        return q, self.kin.fk_world(q)
 
     def solve(self, T_world, seed):
         q = self.kin.ik_world(T_world, seed)
@@ -104,23 +121,36 @@ class EEExecutor:
         """Single target that the motion stops at (e.g. holding still)."""
         return self.send_plan([T_world], width, stops=True)
 
-    def send_chunk(self, targets):
+    def send_chunk(self, targets, times=None, now=None):
         """Execute a policy action chunk: targets[k] (4x4 world EE pose) is reached (k+1)*dt from
         now. Sent as ONE positions-only trajectory, so JTC interpolates linearly between the 10 Hz
         setpoints - the paper's execution scheme (App. D.0.1) - and the whole chunk is committed
         (the next chunk is IK-seeded from its last point). Gripper width is the caller's job, per
-        tick. Returns the (speed-clamped) targets actually commanded."""
-        Ts, q = [], self.q_cmd
-        prev_T = self.ee_cmd
-        points = []
-        for k, T in enumerate(targets):
-            T = self._speed_clamp(T, prev_T)
+        tick. Returns the (speed-clamped) targets actually commanded.
+
+        Timed mode (latency compensation, evaluate --latency-comp): times[k] = seconds from now at
+        which targets[k] is reached (increasing), now = the current sim time. The chunk then starts
+        from where the PREVIOUSLY sent timed chunk is commanding the arm at `now` (commanded_at), not
+        from that chunk's end - a new chunk replaces the old one mid-way - and the speed clamp uses
+        each segment's real duration."""
+        if times is None:
+            times = [(k + 1) * self.dt for k in range(len(targets))]
+        q, prev_T = self.q_cmd, self.ee_cmd
+        if now is not None and self._sched is not None:
+            q, prev_T = self.commanded_at(now)
+        q_start = q
+        Ts, qs, points, t_prev = [], [], [], 0.0
+        for T, t in zip(targets, times):
+            T = self._speed_clamp(T, prev_T, t - t_prev)
             q = self.solve(T, q)
-            points.append(JointTrajectoryPoint(positions=q.tolist(), time_from_start=_duration((k + 1) * self.dt)))
+            points.append(JointTrajectoryPoint(positions=q.tolist(), time_from_start=_duration(t)))
             Ts.append(T)
-            prev_T = T
+            qs.append(q)
+            prev_T, t_prev = T, t
         self._traj_pub.publish(JointTrajectory(joint_names=ARM_JOINTS, points=points))  # zero stamp = now
         self.q_cmd, self.ee_cmd = q, Ts[-1]
+        if now is not None:
+            self._sched = (now + np.concatenate([[0.0], times]), [q_start] + qs)
         return Ts
 
     def move_joints(self, q_target, duration):
@@ -130,6 +160,7 @@ class EEExecutor:
         self._traj_pub.publish(msg)
         self.q_cmd = np.asarray(q_target, dtype=float).copy()
         self.ee_cmd = self.kin.fk_world(self.q_cmd)
+        self._sched = None
 
     def set_width(self, width, force=False):
         width = float(width)
@@ -145,13 +176,13 @@ class EEExecutor:
         if not self._gripper.wait_for_server(timeout_sec=timeout):
             raise RuntimeError(f"{GRIPPER_ACTION} unavailable")
 
-    def _speed_clamp(self, T, prev_T):
-        """Limit the step from prev_T to MAX_EE_SPEED * dt (a safety net for policy outputs; the
-        oracle's plans never hit it)."""
+    def _speed_clamp(self, T, prev_T, dt=None):
+        """Limit the step from prev_T to MAX_EE_SPEED * dt (default: the 10 Hz tick; a safety net
+        for policy outputs; the oracle's plans never hit it)."""
         if prev_T is None:
             return T
         step = T[:3, 3] - prev_T[:3, 3]
-        max_step = MAX_EE_SPEED * self.dt
+        max_step = MAX_EE_SPEED * (self.dt if dt is None else dt)
         n = np.linalg.norm(step)
         if n <= max_step:
             return T

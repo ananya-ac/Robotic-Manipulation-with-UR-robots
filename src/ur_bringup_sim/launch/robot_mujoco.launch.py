@@ -72,6 +72,8 @@ def launch_setup(context, *args, **kwargs):
     camera_offset_x = LaunchConfiguration("camera_offset_x").perform(context)
     camera_offset_y = LaunchConfiguration("camera_offset_y").perform(context)
     camera_mass = LaunchConfiguration("camera_mass").perform(context)
+    camera_sensor = LaunchConfiguration("camera_sensor").perform(context)
+    sim_speed_factor = LaunchConfiguration("sim_speed_factor").perform(context)
     world = LaunchConfiguration("world").perform(context)
     camera_fovy = LaunchConfiguration("camera_fovy").perform(context) or default_camera_fovy(world)
 
@@ -96,6 +98,7 @@ def launch_setup(context, *args, **kwargs):
         " camera_offset_y:=", camera_offset_y,
         " camera_mass:=", camera_mass,
         " camera_fovy:=", camera_fovy,
+        " camera_sensor:=", camera_sensor,
     ]).perform(context)
     robot_only_urdf_path = os.path.join(work_dir, "robot_only.urdf")
     with open(robot_only_urdf_path, "w") as f:
@@ -173,8 +176,10 @@ def launch_setup(context, *args, **kwargs):
         " camera_offset_y:=", camera_offset_y,
         " camera_mass:=", camera_mass,
         " camera_fovy:=", camera_fovy,
+        " camera_sensor:=", camera_sensor,
         " headless:=", headless,
         " mujoco_model_path:=", scene_path,
+        *([" sim_speed_factor:=", sim_speed_factor] if sim_speed_factor else []),
     ]).perform(context)
     robot_description = {"robot_description": ParameterValue(robot_description_content, value_type=str)}
 
@@ -268,5 +273,13 @@ def generate_launch_description():
         DeclareLaunchArgument("camera_fovy", default_value="",
                               description="Wrist camera vertical FOV in deg; empty = per world "
                                           "(42.5 for dp_station*, else 54.9)"),
+        DeclareLaunchArgument("camera_sensor", default_value="true",
+                              description="Render the wrist camera and publish its image topics "
+                                          "(false = no camera sensor, nothing needs OpenGL; "
+                                          "the D435 body/mass stays)"),
+        DeclareLaunchArgument("sim_speed_factor", default_value="",
+                              description="Sim real-time factor, e.g. 0.25 (empty = mujoco_ros2_control "
+                                          "default). Use with software-rendered cameras that can't keep "
+                                          "up in real time; data is sim-time stamped either way"),
         OpaqueFunction(function=launch_setup),
     ])

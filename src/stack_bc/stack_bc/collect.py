@@ -53,6 +53,7 @@ from stack_bc.oracle import OracleFailure, ScriptedStackOracle
 from stack_bc.oracle_unknown import PerceptionStackOracle
 from stack_bc.active_scan import ActiveScanner
 from stack_bc.perception_client import PerceptionClient
+from stack_bc.progress import ProgressBar, quiet_output
 from stack_bc.camera import CAMERA_SETTLE, DEPTH_TOPIC, FRONT_IMAGE_TOPIC, IMAGE_TOPIC, MAX_IMAGE_AGE, WristCamera
 from stack_bc.randomize import ColorRandomizer, sample_colors
 from stack_bc.recorder import EpisodeBuffer, ReplayWriter
@@ -73,6 +74,7 @@ SCAN_MOVE_TIME = task.SCAN_MOVE_TIME   # unrecorded joint moves to / from task.S
 # Image guard (--wrist-images): episodes with more than MAX_STALE_IMAGES stale wrist frames
 # (camera.MAX_IMAGE_AGE) fail ("timing") like the tick guard above.
 MAX_STALE_IMAGES = 3
+TERM = None                   # the real terminal once quiet_output() has moved stdout/stderr to the log
 
 
 class TickRecorder(threading.Thread):
@@ -290,6 +292,11 @@ def main():
     parser.add_argument("--front-images", action="store_true",
                         help="also record the DP-paper station's fixed front camera (data/front_rgb, 240x320 RGB; "
                         "needs --wrist-images and the station world, world:=dp_station_mujoco.xml)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print everything (MoveIt, ROS, per-episode lines) to the terminal instead of "
+                        "a progress bar; by default all of that goes to --log")
+    parser.add_argument("--log", default=None,
+                        help="log file for the full output when not --verbose (default: <out>.log, appended)")
     args = parser.parse_args()
     if args.wrist_depth and not args.wrist_images:
         parser.error("--wrist-depth needs --wrist-images")
@@ -309,6 +316,12 @@ def main():
             parser.error("--transit applies to --oracle obj_known only (obj_unknown always uses OMPL)")
     elif args.transit == "ompl" and args.scene == "sensors":
         parser.error("--transit ompl plans against the ground-truth world; drop --scene sensors")
+    global TERM
+    log_path = os.path.expanduser(args.log) if args.log else out.rstrip("/") + ".log"
+    if not args.verbose:
+        # Before any ROS / MoveIt init, so their native loggers write into the log too.
+        TERM = quiet_output(log_path)
+        TERM.write(f"logging full output to {log_path}\n")
     sim = SimNode("stack_bc_collect")
     env = StackEnv(sim.node, sim.clock)
     if env.has_marker and (args.oracle != "obj_known" or args.scene == "sensors"):
@@ -353,9 +366,14 @@ def main():
         perception = PerceptionClient(sim.node)
         scanner = ActiveScanner(sim, env, motion, ex, scene, perception)
 
+    progress = None
+    if TERM is not None:
+        progress = ProgressBar(TERM, args.episodes, writer.n_episodes, name=os.path.basename(out.rstrip("/")))
     added, attempts = 0, 0
     while added < args.episodes and attempts < max_attempts:
         t0 = time.time()
+        if progress:
+            progress.start_episode(seed)
         buf, success, reason, order, rec, extra_meta = run_episode(
             sim, env, motion, ex, seed, scene, scanner, perception, transit=args.transit, randomizer=randomizer,
             camera=camera, front=front)
@@ -372,9 +390,18 @@ def main():
               f"({time.time() - t0:.0f}s wall) {reason}{timing}  "
               f"[added {added}/{args.episodes}, attempts {attempts}, dataset {writer.n_episodes} episodes]",
               flush=True)
+        if progress:
+            stale = f" | {rec.stale_images} stale" if camera is not None else ""
+            progress.end_episode(success, f"{'OK  ' if success else 'FAIL'} seed {seed:<5} order {order} "
+                                          f"{len(buf):4d} steps {time.time() - t0:5.0f}s  {reason}{stale}")
         seed += 1
+    final = (f"stopped after {attempts} attempts with {added}/{args.episodes} successes"
+             if added < args.episodes else
+             f"done: added {added}/{args.episodes} in {attempts} attempts, dataset {writer.n_episodes} episodes")
     if added < args.episodes:
-        print(f"stopped after {attempts} attempts with {added}/{args.episodes} successes", flush=True)
+        print(final, flush=True)
+    if progress:
+        progress.close(final)
     # No explicit motion/rclpy shutdown: moveit_py crashes inside it (see __main__ below). Return the
     # ROS/MoveIt objects so they stay referenced - letting them be garbage-collected as main()
     # returns runs MoveItPy's C++ destructor, which segfaults before os._exit is reached.
@@ -391,10 +418,14 @@ if __name__ == "__main__":
         keepalive = main()  # noqa: F841 - held until os._exit, see main()
     except SystemExit as exc:   # argparse errors / --help: already reported
         code = exc.code if isinstance(exc.code, int) else 1
-    except BaseException:
+    except BaseException as exc:
         import traceback
         traceback.print_exc()
         code = 1
+        if TERM is not None:   # stderr is the log file now: say so on the terminal too
+            msg = "interrupted (Ctrl+C)" if isinstance(exc, KeyboardInterrupt) else f"{type(exc).__name__}: {exc}"
+            TERM.write(f"\nstopped - {msg}\nfull traceback and output in the log\n")
+            TERM.flush()
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

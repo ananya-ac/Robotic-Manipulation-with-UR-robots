@@ -9,6 +9,12 @@ server, execute the returned action chunk (one positions-only trajectory; the pa
 interpolates its 10 Hz setpoints the same way, App. D.0.1), and repeat. Observations are built
 with stack_bc.spaces.state_vector - the same function the recorder used for training data.
 
+--latency-comp: by default a chunk's setpoints are timed from when it is SENT, so every chunk runs
+~one inference latency behind the observation it was predicted from. With the flag, each action is
+timed to that observation (as diffusion_policy's eval_real_robot.py): actions whose time passed
+during inference are dropped, the server's full predicted horizon keeps the arm moving until the
+next chunk arrives, and the next chunk takes over from where the arm is being driven at that moment.
+
 Gripper: the demos only ever command fully open (85 mm) or closed (0 = force-limited squeeze), so
 the predicted width is snapped to the nearer of the two; sending an intermediate width to the
 position-controlled gripper would give a weak or no grasp.
@@ -48,6 +54,8 @@ from stack_bc.runtime import SimNode
 DT = 0.1
 SUCCESS_HOLD_TICKS = 10
 GRIPPER_THRESHOLD = (WIDTH_OPEN + WIDTH_CLOSED) / 2
+EXEC_MARGIN = 0.01   # s (sim): --latency-comp drops actions due sooner than this after sending,
+                     # as diffusion_policy's eval_real_robot.py (action_exec_latency)
 
 
 def initial_layout(dataset_path, episode, model):
@@ -102,8 +110,10 @@ class PolicyClient:
 
     def act(self, obs):
         # Image policies get a dict (uint8 frames + float proprio, see ObsHistory); low-dim a float array.
+        # self.last_pred: the full predicted horizon from this step on (None from servers/policies without it).
         payload = {k: np.asarray(v) for k, v in obs.items()} if isinstance(obs, dict) else np.asarray(obs, np.float32)
         rep = self._call({"cmd": "act", "obs": payload})
+        self.last_pred = rep.get("action_pred")
         return rep["action"], rep["latency_s"]
 
 
@@ -221,11 +231,13 @@ class ObsHistory:
 
 
 def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, marker_xy=None, colors=None,
-            camera=None, front_camera=None):
+            camera=None, front_camera=None, latency_comp=False):
     """marker_xy: stack-location marker (marker world; success requires the tower on it).
     colors: (randomize.ColorRandomizer, rgba) applied after the reset.
     camera: camera.WristCamera, required for image policies (which start at task.SCAN_Q).
-    front_camera: camera.WristCamera on FRONT_IMAGE_TOPIC, required for policies with a "front" input."""
+    front_camera: camera.WristCamera on FRONT_IMAGE_TOPIC, required for policies with a "front" input.
+    latency_comp: time each chunk to the observation it was predicted from instead of to when it is
+    sent (see send_timed_chunk); default off = the original behaviour."""
     To, Ta = info["n_obs_steps"], info["n_action_steps"]
     ex.move_joints(task.HOME_Q, 2.5)
     ex.set_width(WIDTH_OPEN, force=True)
@@ -242,7 +254,7 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
 
     client.reset()
     history = ObsHistory(info, camera, front_camera)
-    chunk, targets, latencies = None, None, []
+    chunk, targets, latencies, dropped = None, None, [], []
     hold, reason, success = 0, "timeout", False
     t_start = t_next = sim.now()
     tick = 0
@@ -253,10 +265,15 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
         frame = history.start(snap) if tick == 0 else history.push(snap)
 
         if tick % Ta == 0:
+            t_obs = snap.stamp
             chunk, lat = client.act(history.obs())
             latencies.append(lat)
             try:
-                targets = ex.send_chunk([spaces.action_to_target(a)[0] for a in chunk])
+                if latency_comp:
+                    targets, n_drop = send_timed_chunk(sim, ex, chunk, client.last_pred, t_obs)
+                    dropped.append(n_drop)
+                else:
+                    targets = ex.send_chunk([spaces.action_to_target(a)[0] for a in chunk])
             except IKFailure as exc:
                 reason = f"IK: {exc}"
                 break
@@ -274,7 +291,35 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
     return dict(success=success, reason=reason, sim_time=sim.now() - t_start, ticks=tick,
                 latency_mean=float(np.mean(latencies)) if latencies else float("nan"),
                 latency_max=float(np.max(latencies)) if latencies else float("nan"),
-                final_cube_pos=env.snapshot().cube_pos, stale_images=history.stale)
+                final_cube_pos=env.snapshot().cube_pos, stale_images=history.stale,
+                dropped_mean=float(np.mean(dropped)) if dropped else None,
+                dropped_max=int(np.max(dropped)) if dropped else None)
+
+
+def send_timed_chunk(sim, ex, chunk, pred, t_obs):
+    """Latency compensation (diffusion_policy's eval_real_robot.py): action k was predicted for the
+    observation at sim time t_obs and is the pose to reach at t_obs + (k+1)*DT (the dataset's
+    convention: the action at tick t is the planned pose for t + DT). Actions due sooner than
+    EXEC_MARGIN after sending are dropped - their time has passed while the policy was inferring -
+    and the rest are sent with their remaining times. pred (the server's full predicted horizon, if
+    any) extends the chunk past its Ta executed steps, so the arm keeps moving through the NEXT
+    inference instead of stopping at the chunk's end; the next chunk replaces it mid-way
+    (EEExecutor.send_chunk starts from where this one is commanding the arm at that moment).
+    Returns (per-tick targets for chunk[0..Ta-1]: the commanded pose where sent, else the policy's,
+    number of leading actions dropped)."""
+    plan = chunk if pred is None else pred
+    now = sim.now()
+    reach = t_obs + DT * np.arange(1, len(plan) + 1)
+    keep = reach > now + EXEC_MARGIN
+    if not keep.any():        # the whole plan is already in the past: go to its last setpoint, one tick out
+        keep[-1], reach[-1] = True, now + DT
+    idx = np.nonzero(keep)[0]
+    sent = ex.send_chunk([spaces.action_to_target(plan[k])[0] for k in idx], times=list(reach[idx] - now), now=now)
+    targets = [spaces.action_to_target(a)[0] for a in chunk]
+    for j, k in enumerate(idx):
+        if k < len(targets):
+            targets[k] = sent[j]
+    return targets, int(idx[0])
 
 
 def main():
@@ -284,6 +329,10 @@ def main():
     parser.add_argument("--port", type=int, default=5555)
     parser.add_argument("--max-time", type=float, default=60.0, help="s of sim time per rollout")
     parser.add_argument("--record", default=None, help="optional zarr to save rollouts to (demo format)")
+    parser.add_argument("--latency-comp", action="store_true",
+                        help="time each action chunk to the observation it was predicted from (drop actions whose "
+                        "time passed during inference, keep the arm moving on the predicted horizon), as "
+                        "diffusion_policy's eval_real_robot.py; default: chunks timed from when they are sent")
     args = parser.parse_args()
 
     sim = SimNode("stack_bc_evaluate")
@@ -327,7 +376,7 @@ def main():
         t0 = time.time()
         res = rollout(sim, env, ex, client, info, xy, yaw, args.max_time, buf, marker_xy=marker_xy,
                       colors=(randomizer, rgba) if rgba is not None else None, camera=camera,
-                      front_camera=front_camera)
+                      front_camera=front_camera, latency_comp=args.latency_comp)
         results.append(res)
         if writer and len(buf):
             extra_meta = {}
@@ -339,7 +388,9 @@ def main():
         print(f"episode {ep} (demo order {demo_order}): {'SUCCESS' if res['success'] else 'FAIL'} "
               f"({res['reason']}) | {res['sim_time']:.1f}s sim, {time.time() - t0:.0f}s wall | "
               f"policy latency mean {res['latency_mean'] * 1000:.0f} ms, max {res['latency_max'] * 1000:.0f} ms"
-              + (f" | stale wrist frames {res['stale_images']}" if camera else ""), flush=True)
+              + (f" | stale wrist frames {res['stale_images']}" if camera else "")
+              + (f" | latency-comp: dropped {res['dropped_mean']:.2f} leading actions/chunk (max {res['dropped_max']})"
+                 if res["dropped_mean"] is not None else ""), flush=True)
         print("  final cube positions:", np.round(res["final_cube_pos"], 3).tolist(), flush=True)
     n_ok = sum(r["success"] for r in results)
     print(f"success {n_ok}/{len(results)}", flush=True)
