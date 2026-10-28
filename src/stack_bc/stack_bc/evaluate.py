@@ -15,6 +15,23 @@ timed to that observation (as diffusion_policy's eval_real_robot.py): actions wh
 during inference are dropped, the server's full predicted horizon keeps the arm moving until the
 next chunk arrives, and the next chunk takes over from where the arm is being driven at that moment.
 
+--exec spline: the default policy execution above is positions-only (JTC interpolates linearly,
+velocity jumps at every 10 Hz point). spline sends joint velocities on every point, so JTC follows
+a velocity-continuous cubic spline through the same setpoints, and the rest of the predicted
+horizon as lookahead (replaced by the next chunk). The demos themselves were executed by MoveIt
+(motion.py: one time-parameterized Pilz LIN / OMPL trajectory per move), smoother still; neither
+mode reproduces that exactly. Works with and without --latency-comp.
+
+--exec interp: the paper's execution exactly (App. D.0.1; diffusion_policy eval_real_robot.py +
+RTDEInterpolationController), through interpolation.InterpolationController - the controller
+`collect --exec interp` recorded its demos through. Each action is timed to the observation it
+was predicted from (t_obs + (k+1)*DT); actions due no later than EXEC_MARGIN from now are dropped
+and the rest scheduled as waypoints (linear position / slerp, speed-capped, sampled at 125 Hz). If
+none is left (over budget), the last one is scheduled for the next DT grid time. The policy is
+queried every --steps-per-inference ticks (default 6 as eval_real_robot.py, < n_action_steps = 8),
+so the next chunk is spliced in before the current one runs out. Always timed to the observation:
+--latency-comp does not apply.
+
 Gripper: the demos only ever command fully open (85 mm) or closed (0 = force-limited squeeze), so
 the predicted width is snapped to the nearer of the two; sending an intermediate width to the
 position-controlled gripper would give a weak or no grasp.
@@ -48,14 +65,16 @@ from stack_bc.env import StackEnv, has_marker, stack_success
 from stack_bc.randomize import ColorRandomizer
 from stack_bc.executor import EEExecutor, IKFailure
 from stack_bc.gripper import WIDTH_CLOSED, WIDTH_OPEN
+from stack_bc.interpolation import InterpolationController
 from stack_bc.recorder import EpisodeBuffer, ReplayWriter
 from stack_bc.runtime import SimNode
 
 DT = 0.1
 SUCCESS_HOLD_TICKS = 10
 GRIPPER_THRESHOLD = (WIDTH_OPEN + WIDTH_CLOSED) / 2
-EXEC_MARGIN = 0.01   # s (sim): --latency-comp drops actions due sooner than this after sending,
-                     # as diffusion_policy's eval_real_robot.py (action_exec_latency)
+EXEC_MARGIN = 0.01   # s (sim): --latency-comp / --exec interp drop actions due sooner than this after
+                     # sending, as diffusion_policy's eval_real_robot.py (action_exec_latency)
+STEPS_PER_INFERENCE = 6   # --exec interp default: eval_real_robot.py's steps_per_inference
 
 
 def initial_layout(dataset_path, episode, model):
@@ -231,13 +250,19 @@ class ObsHistory:
 
 
 def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, marker_xy=None, colors=None,
-            camera=None, front_camera=None, latency_comp=False):
+            camera=None, front_camera=None, latency_comp=False, spline=False, interp=None,
+            steps_per_inference=None):
     """marker_xy: stack-location marker (marker world; success requires the tower on it).
     colors: (randomize.ColorRandomizer, rgba) applied after the reset.
     camera: camera.WristCamera, required for image policies (which start at task.SCAN_Q).
     front_camera: camera.WristCamera on FRONT_IMAGE_TOPIC, required for policies with a "front" input.
     latency_comp: time each chunk to the observation it was predicted from instead of to when it is
-    sent (see send_timed_chunk); default off = the original behaviour."""
+    sent (see send_timed_chunk); default off = the original behaviour.
+    spline: execute chunks as a velocity-continuous spline (EEExecutor.send_chunk spline=True,
+    with the rest of the predicted horizon as lookahead); default off = linear.
+    interp: an interpolation.InterpolationController -> --exec interp (schedule_chunk); overrides
+    latency_comp / spline.
+    steps_per_inference: query the policy every this many ticks (default n_action_steps)."""
     To, Ta = info["n_obs_steps"], info["n_action_steps"]
     ex.move_joints(task.HOME_Q, 2.5)
     ex.set_width(WIDTH_OPEN, force=True)
@@ -251,33 +276,43 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
         sim.sleep(task.SCAN_MOVE_TIME + CAMERA_SETTLE)
     snap = env.snapshot()
     ex.sync(snap.q_arm, snap.ee)
+    if interp is not None:
+        interp.reset(snap.ee, sim.now())
+    period = steps_per_inference or Ta
 
     client.reset()
     history = ObsHistory(info, camera, front_camera)
     chunk, targets, latencies, dropped = None, None, [], []
     hold, reason, success = 0, "timeout", False
     t_start = t_next = sim.now()
-    tick = 0
+    tick, query_tick = 0, 0
     while sim.now() - t_start < max_time:
         sim.wait_until(t_next)
         t_next += DT
         snap = env.snapshot()
         frame = history.start(snap) if tick == 0 else history.push(snap)
 
-        if tick % Ta == 0:
-            t_obs = snap.stamp
+        if tick == 0 or tick - query_tick >= period:
+            t_obs, query_tick = snap.stamp, tick
             chunk, lat = client.act(history.obs())
             latencies.append(lat)
             try:
-                if latency_comp:
-                    targets, n_drop = send_timed_chunk(sim, ex, chunk, client.last_pred, t_obs)
+                if interp is not None:
+                    targets, n_drop = schedule_chunk(sim, interp, chunk, t_obs, t_start)
                     dropped.append(n_drop)
+                elif latency_comp:
+                    targets, n_drop = send_timed_chunk(sim, ex, chunk, client.last_pred, t_obs, spline)
+                    dropped.append(n_drop)
+                elif spline:
+                    plan = chunk if client.last_pred is None else client.last_pred
+                    targets = ex.send_chunk([spaces.action_to_target(a)[0] for a in plan], spline=True,
+                                            commit=len(chunk))
                 else:
                     targets = ex.send_chunk([spaces.action_to_target(a)[0] for a in chunk])
             except IKFailure as exc:
                 reason = f"IK: {exc}"
                 break
-        i = tick % Ta
+        i = tick - query_tick
         width = WIDTH_OPEN if chunk[i][9] > GRIPPER_THRESHOLD else WIDTH_CLOSED
         ex.set_width(width)
         if buf is not None:
@@ -296,7 +331,26 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
                 dropped_max=int(np.max(dropped)) if dropped else None)
 
 
-def send_timed_chunk(sim, ex, chunk, pred, t_obs):
+def schedule_chunk(sim, ctrl, chunk, t_obs, t_start):
+    """--exec interp: eval_real_robot.py's action scheduling on the interpolation controller.
+    Action k is the pose for t_obs + (k+1)*DT (the dataset's convention); actions due no later than
+    EXEC_MARGIN from now are dropped and the rest scheduled; over budget (none left), the last
+    action goes to the next DT grid time after t_start. Returns (per-action targets, number of
+    leading actions dropped)."""
+    targets = [spaces.action_to_target(a)[0] for a in chunk]
+    now = sim.now()
+    reach = t_obs + DT * np.arange(1, len(chunk) + 1)
+    idx = np.nonzero(reach > now + EXEC_MARGIN)[0]
+    if len(idx) == 0:
+        idx = np.array([len(chunk) - 1])
+        reach[-1] = t_start + np.ceil((now - t_start) / DT) * DT
+    for k in idx:
+        ctrl.schedule_waypoint(targets[k], reach[k], now)
+    ctrl.publish(now)
+    return targets, int(idx[0])
+
+
+def send_timed_chunk(sim, ex, chunk, pred, t_obs, spline=False):
     """Latency compensation (diffusion_policy's eval_real_robot.py): action k was predicted for the
     observation at sim time t_obs and is the pose to reach at t_obs + (k+1)*DT (the dataset's
     convention: the action at tick t is the planned pose for t + DT). Actions due sooner than
@@ -314,7 +368,8 @@ def send_timed_chunk(sim, ex, chunk, pred, t_obs):
     if not keep.any():        # the whole plan is already in the past: go to its last setpoint, one tick out
         keep[-1], reach[-1] = True, now + DT
     idx = np.nonzero(keep)[0]
-    sent = ex.send_chunk([spaces.action_to_target(plan[k])[0] for k in idx], times=list(reach[idx] - now), now=now)
+    sent = ex.send_chunk([spaces.action_to_target(plan[k])[0] for k in idx], times=list(reach[idx] - now), now=now,
+                         spline=spline)
     targets = [spaces.action_to_target(a)[0] for a in chunk]
     for j, k in enumerate(idx):
         if k < len(targets):
@@ -333,6 +388,15 @@ def main():
                         help="time each action chunk to the observation it was predicted from (drop actions whose "
                         "time passed during inference, keep the arm moving on the predicted horizon), as "
                         "diffusion_policy's eval_real_robot.py; default: chunks timed from when they are sent")
+    parser.add_argument("--exec", dest="exec_mode", choices=("linear", "spline", "interp"), default="linear",
+                        help="arm execution of each chunk: linear = positions-only points, JTC interpolates "
+                        "linearly in joint space; spline = points with joint velocities (velocity-continuous "
+                        "cubic spline, zero velocity at the last point), with the predicted horizon as lookahead; "
+                        "interp = the paper's interpolation controller and action scheduling (interpolation.py; "
+                        "for policies trained on collect --exec interp demos)")
+    parser.add_argument("--steps-per-inference", type=int, default=None,
+                        help=f"query the policy every N ticks (default: {STEPS_PER_INFERENCE} with --exec interp, as "
+                        "eval_real_robot.py; n_action_steps otherwise)")
     args = parser.parse_args()
 
     sim = SimNode("stack_bc_evaluate")
@@ -366,6 +430,11 @@ def main():
                               depth="wrist_depth" if camera is not None and camera.depth else "none",
                               station="dp" if env.has_station else "off")
 
+    interp = None
+    if args.exec_mode == "interp":
+        interp = InterpolationController(ex)
+        if args.steps_per_inference is None:
+            args.steps_per_inference = STEPS_PER_INFERENCE
     results = []
     randomizer = None
     for ep in args.episode:
@@ -376,7 +445,9 @@ def main():
         t0 = time.time()
         res = rollout(sim, env, ex, client, info, xy, yaw, args.max_time, buf, marker_xy=marker_xy,
                       colors=(randomizer, rgba) if rgba is not None else None, camera=camera,
-                      front_camera=front_camera, latency_comp=args.latency_comp)
+                      front_camera=front_camera, latency_comp=args.latency_comp,
+                      spline=args.exec_mode == "spline", interp=interp,
+                      steps_per_inference=args.steps_per_inference)
         results.append(res)
         if writer and len(buf):
             extra_meta = {}
@@ -389,7 +460,7 @@ def main():
               f"({res['reason']}) | {res['sim_time']:.1f}s sim, {time.time() - t0:.0f}s wall | "
               f"policy latency mean {res['latency_mean'] * 1000:.0f} ms, max {res['latency_max'] * 1000:.0f} ms"
               + (f" | stale wrist frames {res['stale_images']}" if camera else "")
-              + (f" | latency-comp: dropped {res['dropped_mean']:.2f} leading actions/chunk (max {res['dropped_max']})"
+              + (f" | dropped {res['dropped_mean']:.2f} leading actions/chunk (max {res['dropped_max']})"
                  if res["dropped_mean"] is not None else ""), flush=True)
         print("  final cube positions:", np.round(res["final_cube_pos"], 3).tolist(), flush=True)
     n_ok = sum(r["success"] for r in results)

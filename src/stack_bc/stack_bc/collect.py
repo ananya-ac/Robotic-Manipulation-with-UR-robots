@@ -12,6 +12,8 @@
       [--wrist-depth]        # + the wrist depth from the same render (data/wrist_depth)
       [--front-images]       # + the station's fixed front camera (data/front_rgb); needs the
                              #   DP-paper station world (world:=dp_station_mujoco.xml) and --wrist-images
+      [--exec interp]        # execute through the paper's interpolation controller (teleop.py)
+                             #   instead of MoveIt; needs --oracle obj_known
 
 Marker world (the tower is built on a randomized stack-location marker) is chosen by the sim:
   ros2 launch ur_bringup_sim robot_mujoco.launch.py world:=tabletop_marker_mujoco.xml
@@ -27,6 +29,13 @@ The oracle moves the robot through MoveIt (Pilz LIN trajectories, see motion.py)
 thread; a recorder thread samples a fixed 10 Hz sim-time grid meanwhile, logging the observation
 and the DESIRED action at each tick: the planned trajectory's pose at t + dt, and the commanded
 gripper width (paper Sec. 7.1 / App. D.0.1 - actions are setpoints, not measured next states).
+
+--exec interp (the paper's execution, App. D.0.1): MoveIt only plans; the plans are streamed as 10 Hz
+waypoints (teleop.StreamedMotion, a virtual SpaceMouse operator) through interpolation.
+InterpolationController, the same controller evaluate --exec interp runs the policy through. Each
+tick the recorder issues the operator's command COMMAND_LEAD before the tick (as demo_real_robot.py
+sends its command command_latency before the cycle ends), scheduled for t + dt, then observes at t
+and logs that commanded waypoint as the action. Tagged attrs["exec"] = "interp".
 
 Only SUCCESSFUL episodes are written (--episodes counts successes); failed attempts are reported
 and dropped. Each attempt uses the next seed (for cube placement and stack order), and the next
@@ -48,6 +57,7 @@ from stack_bc import task
 from stack_bc.env import StackEnv, stack_success
 from stack_bc.executor import EEExecutor
 from stack_bc.gripper import WIDTH_OPEN
+from stack_bc.interpolation import InterpolationController
 from stack_bc.motion import MoveItMotion, PlanningFailure
 from stack_bc.oracle import OracleFailure, ScriptedStackOracle
 from stack_bc.oracle_unknown import PerceptionStackOracle
@@ -60,6 +70,7 @@ from stack_bc.recorder import EpisodeBuffer, ReplayWriter
 from stack_bc.runtime import SimNode
 from stack_bc.scene_gt import GTScene
 from stack_bc.scene_sensing import SceneManager
+from stack_bc.teleop import StreamedMotion
 
 DT = 0.1
 SUCCESS_HOLD_TICKS = 10
@@ -74,18 +85,25 @@ SCAN_MOVE_TIME = task.SCAN_MOVE_TIME   # unrecorded joint moves to / from task.S
 # Image guard (--wrist-images): episodes with more than MAX_STALE_IMAGES stale wrist frames
 # (camera.MAX_IMAGE_AGE) fail ("timing") like the tick guard above.
 MAX_STALE_IMAGES = 3
+COMMAND_LEAD = 0.02           # s; --exec interp: operator command issued this long before its tick, so
+                              # it reaches the controller before the previous waypoint (due at the tick)
+                              # is passed (demo_real_robot.py: command_latency 0.01 s on a real clock;
+                              # the sim clock here moves in 10 ms /joint_states steps)
 TERM = None                   # the real terminal once quiet_output() has moved stdout/stderr to the log
 
 
 class TickRecorder(threading.Thread):
     """Samples (observation, desired action) on a fixed 10 Hz sim-time grid until stopped."""
 
-    def __init__(self, sim, env, motion, gripper, buf, perceived=None, camera=None, front=None):
-        """perceived: optional callable -> the oracle's perceived object poses (logged per tick).
+    def __init__(self, sim, env, motion, gripper, buf, perceived=None, camera=None, front=None, teleop=None):
+        """teleop: optional teleop.StreamedMotion (--exec interp) -> each tick issues its next
+        command and logs it as the action, instead of sampling motion's planned trajectory.
+        perceived: optional callable -> the oracle's perceived object poses (logged per tick).
         camera: optional camera.WristCamera -> the newest wrist frame is logged per tick.
         front: optional camera.WristCamera on FRONT_IMAGE_TOPIC -> the newest front frame too (its
         stale frames count towards the same MAX_STALE_IMAGES guard)."""
         self.front = front
+        self.teleop = teleop
         self._last_front_stamp = None
         super().__init__(daemon=True)
         self.sim, self.env, self.motion, self.gripper, self.buf = sim, env, motion, gripper, buf
@@ -128,6 +146,11 @@ class TickRecorder(threading.Thread):
         try:
             t_next = self.sim.now()
             while not self._halt.is_set():
+                if self.teleop is not None:
+                    self.sim.wait_until(t_next - COMMAND_LEAD)
+                    if self._halt.is_set():
+                        break
+                    T_des = self.teleop.tick(t_next + DT)
                 self.sim.wait_until(t_next)
                 if self._halt.is_set():
                     break
@@ -136,8 +159,9 @@ class TickRecorder(threading.Thread):
                 self.worst = max(self.worst, lag)
                 if abs(lag) > TICK_TOLERANCE:
                     self.irregular += 1
-                q_des = self.motion.desired_q(t_next + DT)
-                T_des = self.env.kin.fk_world(q_des) if q_des is not None else snap.ee
+                if self.teleop is None:
+                    q_des = self.motion.desired_q(t_next + DT)
+                    T_des = self.env.kin.fk_world(q_des) if q_des is not None else snap.ee
                 self.buf.record(snap, T_des, self.gripper.width_cmd,
                                 self.perceived() if self.perceived else None,
                                 self._image(snap) if self.camera is not None else None,
@@ -145,6 +169,8 @@ class TickRecorder(threading.Thread):
                 t_next += DT
         except Exception as exc:  # surface recorder crashes to the episode loop
             self.error = exc
+            if self.teleop is not None:
+                self.teleop.error = exc   # unblocks the oracle waiting on the stream
 
     def stop(self):
         self._halt.set()
@@ -196,8 +222,10 @@ def home_and_reset(sim, env, motion, ex, rng, scene=None, scanner=None, colors=N
 
 
 def run_episode(sim, env, motion, ex, seed, scene=None, scanner=None, perception=None, transit="lin",
-                randomizer=None, camera=None, front=None):
-    """randomizer: a randomize.ColorRandomizer -> colour DR, with colours drawn from their own rng
+                randomizer=None, camera=None, front=None, teleop=None):
+    """teleop: a teleop.StreamedMotion -> --exec interp (the oracle's moves are streamed through
+    its interpolation controller, reset here to the episode's start pose).
+    randomizer: a randomize.ColorRandomizer -> colour DR, with colours drawn from their own rng
     stream ([seed, 1]), so layouts and stack orders are the same with or without DR.
     camera: a camera.WristCamera -> wrist images recorded every tick; episodes start at SCAN_Q.
     front: a camera.WristCamera on the station's front camera -> also recorded every tick."""
@@ -220,8 +248,13 @@ def run_episode(sim, env, motion, ex, seed, scene=None, scanner=None, perception
         extra_meta["episode_rgba"] = rgba
     buf = EpisodeBuffer(env.model)
     if scanner is None:
-        oracle = ScriptedStackOracle(sim, env, motion, ex, scene, transit=transit)
-        rec = TickRecorder(sim, env, motion, ex, buf, camera=camera, front=front)
+        if teleop is not None:
+            snap = env.snapshot()
+            ex.sync(snap.q_arm, snap.ee)
+            teleop.ctrl.reset(snap.ee, sim.now())
+            teleop.reset(snap.ee)
+        oracle = ScriptedStackOracle(sim, env, motion if teleop is None else teleop, ex, scene, transit=transit)
+        rec = TickRecorder(sim, env, motion, ex, buf, camera=camera, front=front, teleop=teleop)
     else:
         oracle = PerceptionStackOracle(sim, env, motion, ex, scene, perception, perceived)
         rec = TickRecorder(sim, env, motion, ex, buf, perceived=oracle.perceived_state)
@@ -292,6 +325,10 @@ def main():
     parser.add_argument("--front-images", action="store_true",
                         help="also record the DP-paper station's fixed front camera (data/front_rgb, 240x320 RGB; "
                         "needs --wrist-images and the station world, world:=dp_station_mujoco.xml)")
+    parser.add_argument("--exec", dest="exec_mode", choices=("moveit", "interp"), default="moveit",
+                        help="arm execution: moveit (MoveIt executes each planned move) or interp (plans streamed "
+                        "as 10 Hz waypoints through the paper's interpolation controller, as evaluate --exec "
+                        "interp runs the policy; see teleop.py); needs --oracle obj_known")
     parser.add_argument("--verbose", action="store_true",
                         help="print everything (MoveIt, ROS, per-episode lines) to the terminal instead of "
                         "a progress bar; by default all of that goes to --log")
@@ -306,6 +343,8 @@ def main():
         # From SCAN_Q (tip z 0.575) the LIN transit's horizontal leg would run at that height,
         # above the IK-feasible ceiling (~0.55) over most of the table; OMPL plans around it.
         parser.error("--wrist-images needs --oracle obj_known --transit ompl")
+    if args.exec_mode == "interp" and args.oracle != "obj_known":
+        parser.error("--exec interp needs --oracle obj_known")
     max_attempts = args.max_attempts or 2 * args.episodes
 
     out = os.path.expanduser(args.out)
@@ -336,7 +375,7 @@ def main():
                           else "none",
                           start="scan" if args.wrist_images else "home",
                           depth="wrist_depth" if args.wrist_depth else "none",
-                          station="dp" if env.has_station else "off")
+                          station="dp" if env.has_station else "off", exec_mode=args.exec_mode)
     writer.truncate_partial()
     seed = int(writer.root.attrs.get("next_seed", args.seed))
 
@@ -361,6 +400,9 @@ def main():
         scene = SceneManager(sim.node, env.urdf, motion.scene_monitor)
     elif args.transit == "ompl":
         scene = GTScene(env, motion.scene_monitor, env.urdf)
+    teleop = None
+    if args.exec_mode == "interp":
+        teleop = StreamedMotion(sim, env, motion, InterpolationController(ex), dt=DT)
     perception = scanner = None
     if args.oracle == "obj_unknown":
         perception = PerceptionClient(sim.node)
@@ -376,7 +418,7 @@ def main():
             progress.start_episode(seed)
         buf, success, reason, order, rec, extra_meta = run_episode(
             sim, env, motion, ex, seed, scene, scanner, perception, transit=args.transit, randomizer=randomizer,
-            camera=camera, front=front)
+            camera=camera, front=front, teleop=teleop)
         attempts += 1
         timing = f" [{rec.irregular} off-slot ticks, worst {rec.worst * 1000:.0f} ms]" if rec.irregular else ""
         if camera is not None:

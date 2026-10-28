@@ -30,7 +30,11 @@ Protocol (ZMQ REQ/REP on localhost, pickled dicts - local and trusted only):
 "action" is the policy's executable slice (predictions To-1 .. To-1+Ta, un-normalized), i.e.
 exactly what the paper executes before re-planning. "action_pred" continues it to the end of the
 prediction horizon (its first Ta rows equal "action"); evaluate --latency-comp uses the extra rows to
-keep the arm moving while the next chunk is being inferred. Works for both the diffusion policy
+keep the arm moving while the next chunk is being inferred.
+--warm-start S: each chunk's denoising starts from the previous prediction advanced by Ta steps,
+noised to S x the chain, instead of from pure noise (the paper's warm start, Sec 2; no retraining:
+the model denoises from any level). "reset" makes the next query cold again; replies carry
+"warm": bool. Works for both the diffusion policy
 (To=2, Ta=8) and the LSTM-GMM baseline (To=1, Ta=1, stateful - hence "reset"; no "action_pred").
 """
 
@@ -142,6 +146,54 @@ def zero_inputs(spec, n_obs_steps):
     return shapes
 
 
+def warm_start_init(prev_naction, shift):
+    """Initial guess for the next chunk: the previous prediction (normalized, (B, T, Da)) advanced by
+    `shift` executed steps, its last step repeated to fill the end of the horizon."""
+    tail = prev_naction[:, shift:]
+    pad = prev_naction[:, -1:].expand(-1, prev_naction.shape[1] - tail.shape[1], -1)
+    return torch.cat([tail, pad], dim=1)
+
+
+def make_warm_sampler(policy, init_naction, strength):
+    """Replacement for policy.conditional_sample (same signature, all diffusion_policy UNet policies)
+    that starts from init_naction noised to a level of `strength` instead of from pure noise
+    (SDEdit-style partial denoising; the paper's warm start, Sec 2 - not in the released code).
+
+    The model was trained to denoise from every timestep, so no retraining is needed: noise the
+    guess to the first inference timestep below strength * num_train_timesteps, then run the
+    scheduler's remaining steps conditioned on the CURRENT observation as usual."""
+    def sample(condition_data, condition_mask, local_cond=None, global_cond=None, generator=None, **kwargs):
+        model, scheduler = policy.model, policy.noise_scheduler
+        scheduler.set_timesteps(policy.num_inference_steps)
+        t_max = strength * scheduler.config.num_train_timesteps
+        steps = [t for t in scheduler.timesteps if int(t) < t_max] or [scheduler.timesteps[-1]]
+        x0 = condition_data.clone()
+        da = init_naction.shape[-1]
+        x0[..., :da] = init_naction.to(x0.dtype)      # action dims first (+ obs dims when not global cond)
+        noise = torch.randn(x0.shape, dtype=x0.dtype, device=x0.device, generator=generator)
+        trajectory = scheduler.add_noise(x0, noise, torch.tensor([int(steps[0])], device=x0.device))
+        for t in steps:
+            trajectory[condition_mask] = condition_data[condition_mask]
+            model_output = model(trajectory, t, local_cond=local_cond, global_cond=global_cond)
+            trajectory = scheduler.step(model_output, t, trajectory, generator=generator, **kwargs).prev_sample
+        trajectory[condition_mask] = condition_data[condition_mask]
+        return trajectory
+    return sample
+
+
+def predict(policy, batch, warm=None):
+    """policy.predict_action, optionally warm-started: warm = (init_naction, strength). The policy's own
+    predict_action still does the obs encoding, normalization and slicing; only its sampler is swapped
+    for this one call."""
+    if warm is None:
+        return policy.predict_action(batch)
+    policy.conditional_sample = make_warm_sampler(policy, *warm)
+    try:
+        return policy.predict_action(batch)
+    finally:
+        del policy.conditional_sample        # back to the class method
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ckpt", required=True)
@@ -155,7 +207,14 @@ def main():
                         help="denoising steps per query. <100 swaps in a DDIM sampler over the same trained "
                              "model (paper Sec. 3.4 / Table 7 real-world: 16); 100 = the full DDPM chain "
                              "(~0.4 s/query on an RTX 4070, too slow for 10 Hz control)")
+    parser.add_argument("--warm-start", type=float, default=0.0, metavar="S",
+                        help="warm-start each chunk from the previous prediction (advanced by n_action_steps), "
+                             "noised to S x the diffusion chain and denoised from there (0 < S <= 1; smaller = "
+                             "closer to the previous plan). 0 (default) = every chunk from pure noise. The first "
+                             "query after a 'reset' is always cold")
     args = parser.parse_args()
+    if not 0.0 <= args.warm_start <= 1.0:
+        parser.error("--warm-start must be in [0, 1]")
     sys.path.insert(0, os.path.expanduser(args.dp_root))
     sys.path.insert(0, os.path.expanduser(args.stack_dp_root))
     global depth_unit
@@ -170,6 +229,8 @@ def main():
             from diffusers.schedulers.scheduling_ddim import DDIMScheduler
             policy.noise_scheduler = DDIMScheduler.from_config(policy.noise_scheduler.config)
         policy.num_inference_steps = args.inference_steps
+    elif args.warm_start > 0:
+        raise SystemExit("--warm-start needs a diffusion policy checkpoint")
     spec = obs_spec(cfg)
     To = int(cfg.n_obs_steps)
     info = dict(n_obs_steps=To, n_action_steps=int(cfg.n_action_steps), horizon=int(cfg.horizon),
@@ -177,7 +238,10 @@ def main():
                 action_dim=int(cfg.shape_meta.action.shape[0]) if spec else int(cfg.action_dim),
                 obs_keys=spec, inputs=required_inputs(spec) if spec else None,
                 inference_steps=int(args.inference_steps) if is_diffusion else None,
+                warm_start=args.warm_start if is_diffusion else None,
                 ckpt=os.path.abspath(args.ckpt))
+    Ta = info["n_action_steps"]
+    prev_naction = None     # last prediction, normalized (warm start); cleared by "reset"
 
     # Warm-up pass (CUDA init/kernels) so the first real request isn't slow.
     with torch.no_grad():
@@ -197,6 +261,7 @@ def main():
             continue
         if req.get("cmd") == "reset":
             policy.reset()  # start-of-episode: clears recurrent state (no-op for diffusion policies)
+            prev_naction = None
             sock.send_pyobj({"ok": True})
             continue
         if req.get("cmd") != "act":
@@ -215,10 +280,15 @@ def main():
                 continue
             batch = {"obs": torch.from_numpy(obs)[None].to(args.device)}
         t0 = time.perf_counter()
+        warm = None
+        if args.warm_start > 0 and prev_naction is not None:
+            warm = (warm_start_init(prev_naction, Ta), args.warm_start)
         with torch.no_grad():
-            out = policy.predict_action(batch)
+            out = predict(policy, batch, warm)
+            if args.warm_start > 0:   # keep this prediction (normalized, full horizon) for the next query
+                prev_naction = policy.normalizer["action"].normalize(out["action_pred"])
         action = out["action"][0].cpu().numpy().astype(np.float32)
-        rep = {"action": action, "latency_s": time.perf_counter() - t0}
+        rep = {"action": action, "latency_s": time.perf_counter() - t0, "warm": warm is not None}
         if "action_pred" in out:   # the full predicted horizon; from step To-1 on = "action" + the rest
             rep["action_pred"] = out["action_pred"][0, To - 1:].cpu().numpy().astype(np.float32)
         sock.send_pyobj(rep)

@@ -22,7 +22,7 @@ import numpy as np
 import zarr
 from numcodecs import Blosc
 
-IMAGE_KEYS = ("wrist_rgb",)
+IMAGE_KEYS = ("wrist_rgb", "front_rgb")   # JPEG 2000 arrays written by stack_bc.recorder (front: station world)
 LZ4 = Blosc(cname="lz4", clevel=5, shuffle=Blosc.SHUFFLE)
 BLOCK = 512   # frames per worker task
 

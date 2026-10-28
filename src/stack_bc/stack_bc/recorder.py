@@ -18,6 +18,9 @@
                                           poses (pos + rot6d per cube, NaN until seen), for analysis
   attrs["oracle"]                         "obj_known" | "obj_unknown" (untagged = obj_known)
   attrs["transit"]                        obj_known only: "lin" | "ompl" (untagged = lin)
+  attrs["exec"]                           "moveit" (MoveIt executes the planned moves) | "interp" (plans
+                                          streamed through the paper's interpolation controller,
+                                          collect --exec interp) (untagged = "moveit")
 Marker world (tabletop_marker_mujoco.xml; the tower is built on a stack-location marker):
   data/target_pose    (T, 3)   float32   marker center (spaces.target_vector; constant per episode;
                                           also in qpos as the stack_marker free body)
@@ -141,20 +144,22 @@ class EpisodeBuffer:
 class ReplayWriter:
     # Dataset tags: attrs key -> the value an untagged dataset that already has data implies.
     TAGS = {"oracle": "obj_known", "transit": "lin", "marker": "off", "dr": "none", "images": "none",
-            "start": "home", "depth": "none", "station": "off"}
+            "start": "home", "depth": "none", "station": "off", "exec": "moveit"}
 
     def __init__(self, path, oracle=None, transit=None, marker=None, dr=None, images=None, start=None,
-                 depth=None, station=None):
+                 depth=None, station=None, exec_mode=None):
         """oracle: 'obj_known' | 'obj_unknown' -> root.attrs['oracle']. transit: 'lin' | 'ompl'
         (oracle_obj_known's transit planner). marker: 'on' | 'off'. dr: 'colors' | 'none'.
         images: 'wrist_rgb' | 'wrist_rgb,front_rgb' | 'none'. start: 'scan' | 'home' (recorded
         episodes' first pose). depth: 'wrist_depth' | 'none'. station: 'dp' | 'off' (DP-paper station world).
+        exec_mode: 'moveit' | 'interp' (collect --exec) -> root.attrs['exec'].
         Appending episodes with a different tag than the dataset's is refused (an untagged
         dataset implies TAGS)."""
         register_image_codecs()           # so image arrays of an existing dataset can be opened
         self.root = zarr.open_group(path, mode="a")
         for key, value in (("oracle", oracle), ("transit", transit), ("marker", marker), ("dr", dr),
-                           ("images", images), ("start", start), ("depth", depth), ("station", station)):
+                           ("images", images), ("start", start), ("depth", depth), ("station", station),
+                           ("exec", exec_mode)):
             if value is None:
                 continue
             existing = self.root.attrs.get(key, self.TAGS[key] if "data" in self.root else None)

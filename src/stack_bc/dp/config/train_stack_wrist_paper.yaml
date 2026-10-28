@@ -1,0 +1,148 @@
+# CNN Diffusion Policy with the PAPER's real-world architecture, on the wrist-camera stacking task.
+# Named for intent; it uses diffusion_policy's "hybrid" policy (= robomimic's observation encoder +
+# Diffusion Policy's U-Net denoiser).
+# Copied from diffusion_policy's train_diffusion_unet_real_hybrid_workspace.yaml (the Real Push-T /
+# real-world setup of Chi et al., Table 7: To=2, Ta=8, Tp=16, 67 M-class CNN U-Net):
+#   - DiffusionUnetHybridImagePolicy: robomimic ResNet-18 conv trunk + SpatialSoftmax (32 keypoints,
+#     "replace the global average pooling with a spatial softmax", Sec 3.2) per image key, GroupNorm
+#     (obs_encoder_group_norm), random crop 216x288 (fixed centre crop at eval), trained from scratch
+#   - ConditionalUnet1D down_dims [256, 512, 1024] (65.1 M with one camera; 67.0 M with the paper's two)
+# Differences from train_stack_wrist_image.yaml (the repo's "real_image" config we used before): global
+# average pooling -> spatial softmax, down_dims [512, 1024, 2048] (277.7 M) -> [256, 512, 1024].
+# Changes from the paper config:
+#   - task: stack_wrist_image (one wrist camera + proprio) by default; the same config also runs
+#     task=stack_wrist_rgbd (depth early fusion) and task=stack_wrist_depth_late (late fusion): the
+#     hybrid encoder sizes each image key's first conv from its channel count
+#   - no in-training rollouts (the task's NullImageRunner)
+#   - checkpoints: top-10 by val_loss, checked every epoch (val_every = checkpoint_every = 1), so the
+#     best validation epoch is never lost
+#   - wandb offline
+# policy_server.py serves with 16 DDIM steps (--inference-steps); num_inference_steps below only
+# affects the in-training train_action_mse_error sampling.
+defaults:
+  - _self_
+  - task: stack_wrist_image
+
+name: train_diffusion_unet_hybrid
+_target_: diffusion_policy.workspace.train_diffusion_unet_hybrid_workspace.TrainDiffusionUnetHybridWorkspace
+
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: "default"
+
+horizon: 16
+n_obs_steps: 2
+n_action_steps: 8
+n_latency_steps: 0
+dataset_obs_steps: ${n_obs_steps}
+past_action_visible: False
+keypoint_visible_rate: 1.0
+obs_as_global_cond: True
+
+policy:
+  _target_: diffusion_policy.policy.diffusion_unet_hybrid_image_policy.DiffusionUnetHybridImagePolicy
+
+  shape_meta: ${shape_meta}
+
+  noise_scheduler:
+    _target_: diffusers.schedulers.scheduling_ddim.DDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: True
+    set_alpha_to_one: True
+    steps_offset: 0
+    prediction_type: epsilon
+
+  horizon: ${horizon}
+  n_action_steps: ${eval:'${n_action_steps}+${n_latency_steps}'}
+  n_obs_steps: ${n_obs_steps}
+  num_inference_steps: 8
+  obs_as_global_cond: ${obs_as_global_cond}
+  crop_shape: [216, 288]   # 90% of 240x320
+  diffusion_step_embed_dim: 128
+  down_dims: [256, 512, 1024]
+  kernel_size: 5
+  n_groups: 8
+  cond_predict_scale: True
+  obs_encoder_group_norm: True
+  eval_fixed_crop: True
+
+ema:
+  _target_: diffusion_policy.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 64
+  num_workers: 8
+  shuffle: True
+  pin_memory: True
+  persistent_workers: True
+
+val_dataloader:
+  batch_size: 64
+  num_workers: 8
+  shuffle: False
+  pin_memory: True
+  persistent_workers: True
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+
+training:
+  device: "cuda:0"
+  seed: 42
+  debug: False
+  resume: True
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 600          # the paper config's value; our recent runs override with training.num_epochs=300
+  gradient_accumulate_every: 1
+  use_ema: True
+  rollout_every: 50
+  checkpoint_every: 1      # top-k by val_loss is evaluated every epoch (see checkpoint below)
+  val_every: 1
+  sample_every: 5
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: stack_bc_diffusion_policy
+  resume: True
+  mode: offline
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["${name}", "${task_name}", "${exp_name}"]
+  id: null
+  group: null
+
+checkpoint:
+  topk:
+    monitor_key: val_loss
+    mode: min
+    k: 10
+    format_str: 'epoch={epoch:04d}-val_loss={val_loss:.6f}.ckpt'
+  save_last_ckpt: True
+  save_last_snapshot: False
+
+multi_run:
+  run_dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  wandb_name_base: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}

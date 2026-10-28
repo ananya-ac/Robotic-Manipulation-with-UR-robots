@@ -52,7 +52,8 @@ class EEExecutor:
         self.q_cmd = None             # last commanded arm configuration (IK seed)
         self.ee_cmd = None            # last commanded EE pose (4x4 world)
         self.width_cmd = None
-        self._sched = None            # last timed chunk: (abs sim times, joint configs), see send_chunk
+        self._sched = None            # last timed chunk: (abs sim times, joint configs, joint velocities
+                                      # or None), see send_chunk
 
     def sync(self, q_arm, ee):
         """Re-seed from the measured state (call after reset or any externally driven motion)."""
@@ -61,19 +62,32 @@ class EEExecutor:
         self._sched = None
 
     def commanded_at(self, t):
-        """(q, T) the last timed chunk commands at sim time t: JTC interpolates its positions-only
-        points linearly in joint space, so the same interpolation gives where the arm is being driven
-        right now. Before the first point: the chunk's start state; after the last: its end."""
-        times, qs = self._sched
-        if t <= times[0]:
-            q = qs[0]
-        elif t >= times[-1]:
-            q = qs[-1]
-        else:
-            k = int(np.searchsorted(times, t)) - 1
-            s = (t - times[k]) / (times[k + 1] - times[k])
-            q = (1 - s) * qs[k] + s * qs[k + 1]
+        """(q, T) the last timed chunk commands at sim time t."""
+        q, _ = self._sched_state(t)
         return q, self.kin.fk_world(q)
+
+    def _sched_state(self, t):
+        """(q, qd) the last timed chunk commands at sim time t, interpolated as JTC does: linearly in
+        joint space between positions-only points, cubic Hermite between points with velocities.
+        Before the first point: the chunk's start state; after the last: its end, at rest."""
+        times, qs, vs = self._sched
+        zero = np.zeros_like(qs[0])
+        if t <= times[0]:
+            return qs[0], (zero if vs is None else vs[0])
+        if t >= times[-1]:
+            return qs[-1], zero
+        k = int(np.searchsorted(times, t)) - 1
+        h = times[k + 1] - times[k]
+        s = (t - times[k]) / h
+        q0, q1 = qs[k], qs[k + 1]
+        if vs is None:
+            return (1 - s) * q0 + s * q1, (q1 - q0) / h
+        v0, v1 = vs[k] * h, vs[k + 1] * h
+        q = ((2 * s**3 - 3 * s**2 + 1) * q0 + (s**3 - 2 * s**2 + s) * v0
+             + (-2 * s**3 + 3 * s**2) * q1 + (s**3 - s**2) * v1)
+        qd = ((6 * s**2 - 6 * s) * q0 + (3 * s**2 - 4 * s + 1) * v0
+              + (-6 * s**2 + 6 * s) * q1 + (3 * s**2 - 2 * s) * v1) / h
+        return q, qd
 
     def solve(self, T_world, seed):
         q = self.kin.ik_world(T_world, seed)
@@ -121,7 +135,7 @@ class EEExecutor:
         """Single target that the motion stops at (e.g. holding still)."""
         return self.send_plan([T_world], width, stops=True)
 
-    def send_chunk(self, targets, times=None, now=None):
+    def send_chunk(self, targets, times=None, now=None, spline=False, commit=None):
         """Execute a policy action chunk: targets[k] (4x4 world EE pose) is reached (k+1)*dt from
         now. Sent as ONE positions-only trajectory, so JTC interpolates linearly between the 10 Hz
         setpoints - the paper's execution scheme (App. D.0.1) - and the whole chunk is committed
@@ -132,25 +146,47 @@ class EEExecutor:
         which targets[k] is reached (increasing), now = the current sim time. The chunk then starts
         from where the PREVIOUSLY sent timed chunk is commanding the arm at `now` (commanded_at), not
         from that chunk's end - a new chunk replaces the old one mid-way - and the speed clamp uses
-        each segment's real duration."""
+        each segment's real duration.
+
+        spline=True (evaluate --exec spline): send joint velocities with the positions, central
+        differences over the points' real times as in send_plan, so JTC follows a
+        velocity-continuous cubic spline instead of linear segments. The LAST point gets zero
+        velocity: JTC rejects a trajectory ending in motion (allow_nonzero_velocity_at_trajectory_end
+        defaults to false), and with the predicted horizon as lookahead that point is replaced by
+        the next chunk long before it is reached. commit: how many leading targets are the chunk's
+        executed actions (default all);
+        the rest is lookahead that the next chunk replaces, and an untimed next chunk is IK-seeded
+        from targets[commit - 1]."""
         if times is None:
             times = [(k + 1) * self.dt for k in range(len(targets))]
-        q, prev_T = self.q_cmd, self.ee_cmd
+        q, prev_T, v_start = self.q_cmd, self.ee_cmd, None
         if now is not None and self._sched is not None:
-            q, prev_T = self.commanded_at(now)
+            q, v_start = self._sched_state(now)
+            prev_T = self.kin.fk_world(q)
         q_start = q
-        Ts, qs, points, t_prev = [], [], [], 0.0
+        Ts, qs, t_prev = [], [], 0.0
         for T, t in zip(targets, times):
             T = self._speed_clamp(T, prev_T, t - t_prev)
             q = self.solve(T, q)
-            points.append(JointTrajectoryPoint(positions=q.tolist(), time_from_start=_duration(t)))
             Ts.append(T)
             qs.append(q)
             prev_T, t_prev = T, t
+        vs = None
+        if spline:
+            qa, ta = [q_start] + qs, np.concatenate([[0.0], times])
+            vs = [(qa[k + 1] - qa[k - 1]) / (ta[k + 1] - ta[k - 1]) if k < len(qa) - 1
+                  else np.zeros_like(qa[k]) for k in range(1, len(qa))]
+        points = [JointTrajectoryPoint(positions=q.tolist(), velocities=(vs[k].tolist() if spline else []),
+                                       time_from_start=_duration(t))
+                  for k, (q, t) in enumerate(zip(qs, times))]
         self._traj_pub.publish(JointTrajectory(joint_names=ARM_JOINTS, points=points))  # zero stamp = now
-        self.q_cmd, self.ee_cmd = q, Ts[-1]
+        c = len(targets) if commit is None else commit
+        self.q_cmd, self.ee_cmd = qs[c - 1], Ts[c - 1]
         if now is not None:
-            self._sched = (now + np.concatenate([[0.0], times]), [q_start] + qs)
+            if spline and v_start is None:
+                v_start = np.zeros_like(q_start)
+            self._sched = (now + np.concatenate([[0.0], times]), [q_start] + qs,
+                           [v_start] + vs if spline else None)
         return Ts
 
     def move_joints(self, q_target, duration):

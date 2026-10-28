@@ -81,11 +81,39 @@ class MoveItMotion:
 
     # ---- planning + execution ----------------------------------------------------------------
 
-    def _plan_and_execute(self, params, label):
-        self.arm.set_start_state_to_current_state()
+    def _plan(self, params, label, q_start=None):
+        """Plan from the measured state, or from arm joints q_start (collect --exec interp: the
+        commanded configuration, see teleop.py; the scene's attached bodies are kept, as in
+        planner_backend.OfflinePlanner._start_state). Returns the plan result."""
+        if q_start is None:
+            self.arm.set_start_state_to_current_state()
+        else:
+            with self.scene_monitor.read_only() as scene:
+                rs = scene.current_state
+            jp = rs.joint_positions
+            jp.update(zip(ARM_JOINTS, map(float, q_start)))
+            rs.joint_positions = jp
+            rs.update()
+            self.arm.set_start_state(robot_state=rs)
         result = self.arm.plan(single_plan_parameters=params)
         if not result:
             raise PlanningFailure(f"{label}: {params.planning_pipeline} {params.planner_id or 'default'} planning failed")
+        return result
+
+    def plan_lin(self, T_world, speed, q_start, acc_scale=0.3, label="lin"):
+        """lin()'s plan from q_start, not executed: (times (N,), positions (N, 6))."""
+        set_pose_goal(self.arm, T_world)
+        return trajectory_arrays(self._plan(plan_params(self.robot, "LIN", speed / MAX_TRANS_VEL, acc_scale),
+                                            label, q_start))
+
+    def plan_ompl(self, T_world, q_start, vel_scale=0.2, acc_scale=0.3, label="ompl"):
+        """ompl()'s plan from q_start, not executed: (times (N,), positions (N, 6))."""
+        set_pose_goal(self.arm, T_world)
+        return trajectory_arrays(self._plan(plan_params(self.robot, "", vel_scale, acc_scale, pipeline="ompl"),
+                                            label, q_start))
+
+    def _plan_and_execute(self, params, label):
+        result = self._plan(params, label)
         times, positions = trajectory_arrays(result)
         with self._lock:
             self._active = (self._sim_now(), times, positions)
