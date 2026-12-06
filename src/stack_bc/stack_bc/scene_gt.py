@@ -49,6 +49,38 @@ def _box(obj_id, frame, T, dims):
     return co
 
 
+def _cylinder(obj_id, frame, T, height, radius):
+    co = CollisionObject(id=obj_id, operation=CollisionObject.ADD)
+    co.header.frame_id = frame
+    co.primitives = [SolidPrimitive(type=SolidPrimitive.CYLINDER, dimensions=[float(height), float(radius)])]
+    co.primitive_poses = [_pose(T)]
+    return co
+
+
+def obstacle_objects(poses, padding=None):
+    """CollisionObjects for the cluttered world's obstacles (None = parked, left out). A pose is
+    either a sampled (x, y, yaw), resting on the table as clutter.apply_clutter_qpos places it, or
+    a measured 4x4 world pose (env.Snapshot.obstacles: also right if an obstacle was pushed over).
+    Inflated by padding on every side (default clutter.PLAN_PADDING: execution clearance)."""
+    from stack_bc import clutter
+    pad = clutter.PLAN_PADDING if padding is None else padding
+    objs = []
+    for name, pose in (poses or {}).items():
+        if pose is None:
+            continue
+        if np.shape(pose) == (4, 4):
+            T = np.asarray(pose, dtype=float)
+        else:
+            x, y, yaw = pose
+            T = rot.pose_matrix([x, y, task.TABLE_TOP_Z + clutter.half_height(name)], rot.rot_z(yaw))
+        if name == clutter.WALL:
+            objs.append(_box(name, "world", T, 2 * clutter.WALL_HALF + 2 * pad))
+        else:
+            objs.append(_box(name, "world", T, [2 * (clutter.POST_HALF + pad)] * 2
+                             + [2 * (clutter.half_height(name) + pad)]))
+    return objs
+
+
 def held_cube(snap):
     """Index of the cube centered between the fingers (tip within HELD_MAX_DIST), else None.
     Geometry only - whether it is actually grasped is the caller's call."""
@@ -67,10 +99,34 @@ class GTWorld:
             raise RuntimeError("no gripper links found in robot_description")
         self._attached = False
         self._contact = False
+        self.obstacles = None      # the last set()'s obstacle poses (detour.py routes around them)
+        self.obstacle_padding = None   # None = clutter.PLAN_PADDING; changed only inside padding()
+        self._last = None          # the last set()'s arguments (padding() re-applies them)
 
-    def set(self, cube_pos, cube_rot, held=None, T_tip_held=None):
+    @contextmanager
+    def padding(self, pad):
+        """Obstacles inflated by `pad` (m) instead of clutter.PLAN_PADDING inside the block, including
+        every set() made in it (GTScene.refresh before each plan); None = no change."""
+        if pad is None:
+            yield
+            return
+        old = self.obstacle_padding
+        self.obstacle_padding = pad
+        if self._last is not None:
+            self.set(*self._last)
+        try:
+            yield
+        finally:
+            self.obstacle_padding = old
+            if self._last is not None:
+                self.set(*self._last)
+
+    def set(self, cube_pos, cube_rot, held=None, T_tip_held=None, obstacles=None):
         """Replace the world. held: index of the cube in the hand (attached at T_tip_held, the
-        tip -> cube transform) or None."""
+        tip -> cube transform) or None. obstacles: the cluttered world's poses (stack_bc.clutter),
+        always collision-checked (never in allow_contact), or None for the plain station."""
+        self.obstacles = obstacles
+        self._last = (cube_pos, cube_rot, held, T_tip_held, obstacles)
         if self._attached:
             aco = AttachedCollisionObject(link_name=TIP_LINK)
             aco.object.id, aco.object.operation = HELD_ID, CollisionObject.REMOVE
@@ -81,6 +137,8 @@ class GTWorld:
             scene.remove_all_collision_objects()   # also drops the detached copy MoveIt re-adds
             scene.apply_collision_object(_box(TABLE_ID, "world", table,
                                               [2 * task.TABLE_HALF_EXTENT] * 2 + [TABLE_THICKNESS]))
+            for obj in obstacle_objects(obstacles, padding=self.obstacle_padding):
+                scene.apply_collision_object(obj)
             for i, name in enumerate(task.CUBE_NAMES):
                 if i != held:
                     scene.apply_collision_object(_box(name, "world", rot.pose_matrix(cube_pos[i], cube_rot[i]),
@@ -111,9 +169,10 @@ class GTScene:
         self.held, self.T_tip_held = None, None
 
     def refresh(self):
-        """Rebuild the world from the current GT cube poses (call before every plan)."""
+        """Rebuild the world from the current GT cube (and, cluttered world, obstacle) poses (call
+        before every plan)."""
         snap = self.env.snapshot()
-        self.world.set(snap.cube_pos, snap.cube_rot, self.held, self.T_tip_held)
+        self.world.set(snap.cube_pos, snap.cube_rot, self.held, self.T_tip_held, obstacles=snap.obstacles)
 
     def clear(self):
         self.held, self.T_tip_held = None, None

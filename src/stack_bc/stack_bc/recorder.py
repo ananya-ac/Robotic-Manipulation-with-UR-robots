@@ -53,10 +53,33 @@ Wrist depth (collect --wrist-depth, or backfill_depth.py from qpos):
   attrs["depth"]                          "wrist_depth" (live) | "wrist_depth_backfilled"
                                           (rendered offline) (untagged = "none")
 
+Expert style (collect --expert, oracle.EXPERT_PROFILES; notes/multi_expert.md):
+  attrs["expert"]                         "nominal" | "fast" | "nominal_rrtstar" | "nominal_stomp" | "nominal_lazyprmstar" | "nominal_bitrrt":
+                                          transit speed, approach / lift speeds,
+                                          hover height, transit planner (untagged = "nominal", every
+                                          earlier dataset)
+
+DAgger rollouts (stack_bc.dagger; attrs["source"] = "dagger", untagged = "demo"):
+  data/intervention   (T,)     int16     -1 = the policy drove this tick, k >= 0 = expert segment k
+  data/label_mask     (T,)     bool      the tick's action is an expert label to train on (expert
+                                          segments that completed or were cut by the episode's end;
+                                          the policy's ticks and failed / aborted segments are False)
+  meta/episode_n_interventions (E,) int64, meta/episode_expert_ticks (E,) int64,
+  meta/episode_first_reason (E,) int64 (index into attrs["gate_reasons"], -1 = none),
+  meta/episode_aborted (E,) bool (the gate declared the state irrecoverable)
+DAgger with an expert pool (dagger --expert-pool, expert_pool.py; attrs["expert"] = "pool"):
+  data/expert_id      (T,)     int8      index into attrs["expert_pool"] of the expert labelling the
+                                          tick's segment, -1 = policy tick
+  data/expert_cost    (T, K)   float32   the K experts' scores C_k at that segment's takeover (s;
+                                          inf = did not plan; NaN on policy ticks)
+  attrs["expert_pool"] (names), attrs["expert_select"] ("min_cost" | "random" | "fixed:<name>"),
+  attrs["expert_scoring"] (switch_margin, fail_cost, p_fail)
+
 Dense per-tick (obs_t, action_t) - no pre-chunking; horizons are training-time choices. There is
 deliberately no reward array: offline RL later only needs one added alongside these.
 """
 
+import mujoco
 import numpy as np
 import zarr
 from numcodecs import Blosc
@@ -90,13 +113,16 @@ class EpisodeBuffer:
         self.grip_adr = [model.jnt_qposadr[model.joint(n).id] for n in GRIPPER_JOINTS]
         self.cube_adr = [model.jnt_qposadr[model.body(n).jntadr[0]] for n in task.CUBE_NAMES]
         self.marker_adr = model.jnt_qposadr[model.body(task.MARKER_NAME).jntadr[0]] if has_marker(model) else None
+        # cluttered station: obstacle free joints (snap.obstacles; parked ones at clutter.PARK)
+        from stack_bc import clutter
+        self.obstacle_adr = {n: model.jnt_qposadr[model.body(n).jntadr[0]] for n in clutter.OBSTACLES}             if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, clutter.WALL) >= 0 else {}
         self.nq = model.nq
         self.rows = {k: [] for k in ("state", "action", "qpos", "q_arm", "width", "desired_width", "timestamp")}
 
     def __len__(self):
         return len(self.rows["state"])
 
-    def record(self, snap, T_cmd, width_cmd, perceived=None, image=None, front=None):
+    def record(self, snap, T_cmd, width_cmd, perceived=None, image=None, front=None, intervention=None):
         """perceived: optional (N_CUBES * 9,) the oracle's perceived object poses (oracle_obj_unknown)
         -> data/obj_pose_perceived. Absent for oracle_obj_known, whose schema is unchanged.
         A snapshot with a marker also logs data/target_pose.
@@ -104,7 +130,9 @@ class EpisodeBuffer:
         data/wrist_rgb + data/wrist_stamp, or (stamp, rgb, (240, 320) uint16 depth mm) from
         latest_rgbd() -> also data/wrist_depth.
         front: optional (stamp, (240, 320, 3) uint8) from the station's front camera ->
-        data/front_rgb + data/front_stamp."""
+        data/front_rgb + data/front_stamp.
+        intervention: optional int (stack_bc.dagger: -1 policy tick, k expert segment k) ->
+        data/intervention."""
         qpos = np.zeros(self.nq)
         qpos[self.arm_adr] = snap.q_arm
         qpos[self.grip_adr] = snap.q_gripper
@@ -114,6 +142,15 @@ class EpisodeBuffer:
         if self.marker_adr is not None:
             # A disc lying flat: reset_world places it with identity orientation, and nothing turns it.
             qpos[self.marker_adr:self.marker_adr + 7] = [*snap.marker_pos, 1.0, 0.0, 0.0, 0.0]
+        if self.obstacle_adr:
+            from stack_bc import clutter
+            for name, adr in self.obstacle_adr.items():
+                T = (snap.obstacles or {}).get(name)
+                if T is None:
+                    qpos[adr:adr + 7] = [*clutter.PARK[name], 1.0, 0.0, 0.0, 0.0]
+                else:
+                    x, y, z, w = matrix_to_quat(T[:3, :3])
+                    qpos[adr:adr + 7] = [*T[:3, 3], w, x, y, z]
         r = self.rows
         r["state"].append(spaces.state_vector(snap))
         r["action"].append(spaces.action_vector(T_cmd, width_cmd))
@@ -134,32 +171,43 @@ class EpisodeBuffer:
         if front is not None:
             r.setdefault("front_stamp", []).append(front[0])
             r.setdefault("front_rgb", []).append(front[1])
+        if intervention is not None:
+            r.setdefault("intervention", []).append(np.int16(intervention))
 
     def arrays(self):
         dtypes = {"qpos": np.float64, "timestamp": np.float64, "wrist_stamp": np.float64, "wrist_rgb": np.uint8,
-                  "wrist_depth": np.uint16, "front_stamp": np.float64, "front_rgb": np.uint8}
+                  "wrist_depth": np.uint16, "front_stamp": np.float64, "front_rgb": np.uint8,
+                  "intervention": np.int16, "label_mask": bool, "expert_id": np.int8}
         return {k: np.asarray(v, dtype=dtypes.get(k, np.float32)) for k, v in self.rows.items()}
 
 
 class ReplayWriter:
     # Dataset tags: attrs key -> the value an untagged dataset that already has data implies.
     TAGS = {"oracle": "obj_known", "transit": "lin", "marker": "off", "dr": "none", "images": "none",
-            "start": "home", "depth": "none", "station": "off", "exec": "moveit"}
+            "start": "home", "depth": "none", "station": "off", "exec": "moveit",
+            "order": "random", "noise": "off", "dwell": "on", "source": "demo", "expert": "nominal",
+            "clutter": "off"}
 
     def __init__(self, path, oracle=None, transit=None, marker=None, dr=None, images=None, start=None,
-                 depth=None, station=None, exec_mode=None):
+                 depth=None, station=None, exec_mode=None, order=None, noise=None, dwell=None, source=None,
+                 expert=None, clutter=None):
         """oracle: 'obj_known' | 'obj_unknown' -> root.attrs['oracle']. transit: 'lin' | 'ompl'
-        (oracle_obj_known's transit planner). marker: 'on' | 'off'. dr: 'colors' | 'none'.
-        images: 'wrist_rgb' | 'wrist_rgb,front_rgb' | 'none'. start: 'scan' | 'home' (recorded
-        episodes' first pose). depth: 'wrist_depth' | 'none'. station: 'dp' | 'off' (DP-paper station world).
-        exec_mode: 'moveit' | 'interp' (collect --exec) -> root.attrs['exec'].
+        (oracle_obj_known's transit planner). marker: 'on' | 'off'. dr: 'colors' | 'uniform_cubes'
+        | 'none'. images: 'wrist_rgb' | 'wrist_rgb,front_rgb' | 'none'. start: 'scan' | 'home'
+        (recorded episodes' first pose). depth: 'wrist_depth' | 'none'. station: 'dp' | 'off'
+        (DP-paper station world). exec_mode: 'moveit' | 'interp' (collect --exec) -> root.attrs['exec'].
+        order: 'random' | 'nearest_marker' (collect --order). noise: 'off' | 'on' (collect --noise).
+        dwell: 'on' | 'off' (collect --no-dwell). source: 'demo' | 'dagger' (stack_bc.dagger).
+        expert: an oracle.EXPERT_PROFILES name (collect --expert: speeds, hover, transit planner).
+        clutter: 'on' | 'off' (the cluttered station world, dp_station_clutter_mujoco.xml).
         Appending episodes with a different tag than the dataset's is refused (an untagged
         dataset implies TAGS)."""
         register_image_codecs()           # so image arrays of an existing dataset can be opened
         self.root = zarr.open_group(path, mode="a")
         for key, value in (("oracle", oracle), ("transit", transit), ("marker", marker), ("dr", dr),
                            ("images", images), ("start", start), ("depth", depth), ("station", station),
-                           ("exec", exec_mode)):
+                           ("exec", exec_mode), ("order", order), ("noise", noise), ("dwell", dwell),
+                           ("source", source), ("expert", expert), ("clutter", clutter)):
             if value is None:
                 continue
             existing = self.root.attrs.get(key, self.TAGS[key] if "data" in self.root else None)

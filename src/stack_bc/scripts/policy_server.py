@@ -15,6 +15,11 @@ Protocol (ZMQ REQ/REP on localhost, pickled dicts - local and trusted only):
   {"cmd": "info"}               -> {"n_obs_steps", "n_action_steps", "horizon", "obs_dim", "action_dim",
                                     "obs_keys", "inputs", "inference_steps", "ckpt"}
   {"cmd": "reset"}              -> {"ok": True}   start of episode: clears recurrent state (LSTM-GMM)
+  {"cmd": "reset", "guide": [(4x4, (3,))...]}     ... and, with --guide clearance, sets this episode's
+                                   obstacle boxes (stack_bc.clutter.obstacle_boxes); replies add
+                                   "guided": bool, and every "act" reply then carries "guide": stats
+                                   (stack_dp.guidance.GuideStats.as_dict: fired steps, max displacement,
+                                   final J / min clearance, ms)
   {"cmd": "act", "obs": ...}    -> {"action": (Ta, action_dim) float32, "latency_s": float,
                                     "action_pred": (Tp - To + 1, action_dim) float32 (diffusion policies)}
     low-dim checkpoints: "obs" = (To, obs_dim) float32; info["obs_keys"] / ["inputs"] are None
@@ -181,13 +186,14 @@ def make_warm_sampler(policy, init_naction, strength):
     return sample
 
 
-def predict(policy, batch, warm=None):
-    """policy.predict_action, optionally warm-started: warm = (init_naction, strength). The policy's own
+def predict(policy, batch, warm=None, sampler=None):
+    """policy.predict_action, optionally warm-started (warm = (init_naction, strength)) or with another
+    replacement sampler (clearance guidance: stack_dp.guidance.make_guided_sampler). The policy's own
     predict_action still does the obs encoding, normalization and slicing; only its sampler is swapped
     for this one call."""
-    if warm is None:
+    if warm is None and sampler is None:
         return policy.predict_action(batch)
-    policy.conditional_sample = make_warm_sampler(policy, *warm)
+    policy.conditional_sample = sampler if sampler is not None else make_warm_sampler(policy, *warm)
     try:
         return policy.predict_action(batch)
     finally:
@@ -212,9 +218,29 @@ def main():
                              "noised to S x the diffusion chain and denoised from there (0 < S <= 1; smaller = "
                              "closer to the previous plan). 0 (default) = every chunk from pure noise. The first "
                              "query after a 'reset' is always cold")
+    g = parser.add_argument_group("clearance guidance (stack_dp.guidance; notes/continual.md)")
+    g.add_argument("--guide", choices=("none", "clearance"), default="none",
+                   help="clearance: steer the denoising away from the obstacle boxes the client sends with "
+                        "'reset' (key 'guide': [(4x4 pose, half-extents)], stack_bc.clutter.obstacle_boxes). "
+                        "No boxes (station world, old clients) = unguided")
+    g.add_argument("--guide-mode", choices=("x0", "dps", "final"), default="x0")
+    g.add_argument("--guide-clear", type=float, default=0.025, help="m, wanted clearance (clutter.PLAN_PADDING)")
+    g.add_argument("--guide-scale", type=float, default=1.0, help="gradient step = scale * dJ/da (m per m)")
+    g.add_argument("--guide-max-step", type=float, default=0.01, help="m, cap per gradient step and chunk point")
+    g.add_argument("--guide-inner", type=int, default=2, help="gradient steps per guided DDIM step")
+    g.add_argument("--guide-last-k", type=int, default=6, help="guide only the last k DDIM steps (0 = none)")
+    g.add_argument("--guide-polish", type=int, default=8, help="projection steps on the finished chunk")
+    g.add_argument("--guide-smooth", type=float, default=3.0,
+                   help="Gaussian smoothing of the gradient along the chunk (sigma in steps, 0 = off)")
+    g.add_argument("--guide-sweep", type=int, default=2, help="interpolated points per waypoint segment")
+    g.add_argument("--guide-w-cube", type=float, default=1.0, help="weight of the carried-cube term")
+    g.add_argument("--guide-w-jerk", type=float, default=0.0, help="weight of the jerk (smoothness) term")
+    g.add_argument("--guide-rot", action="store_true", help="also guide the rotation dims (default: positions)")
     args = parser.parse_args()
     if not 0.0 <= args.warm_start <= 1.0:
         parser.error("--warm-start must be in [0, 1]")
+    if args.guide != "none" and args.warm_start > 0:
+        parser.error("--guide and --warm-start can't be combined")
     sys.path.insert(0, os.path.expanduser(args.dp_root))
     sys.path.insert(0, os.path.expanduser(args.stack_dp_root))
     global depth_unit
@@ -231,17 +257,35 @@ def main():
         policy.num_inference_steps = args.inference_steps
     elif args.warm_start > 0:
         raise SystemExit("--warm-start needs a diffusion policy checkpoint")
+    if args.guide != "none":
+        if not is_diffusion:
+            raise SystemExit("--guide needs a diffusion policy checkpoint")
+        from stack_dp import guidance
     spec = obs_spec(cfg)
     To = int(cfg.n_obs_steps)
+    # relative_action checkpoints (stack_dp.relative): predictions are chunks relative to the measured
+    # tip pose at the last obs step - converted back here around the proprio the client sent, so
+    # clients always get absolute targets. Warm start would mix chunks of different references.
+    relative = bool(cfg.task.dataset.get("relative_action", False)) if spec else False
+    if relative and args.warm_start > 0:
+        raise SystemExit("--warm-start is not supported for relative_action checkpoints")
+    if relative:
+        from stack_dp.relative import to_absolute
     info = dict(n_obs_steps=To, n_action_steps=int(cfg.n_action_steps), horizon=int(cfg.horizon),
                 obs_dim=None if spec else int(cfg.obs_dim),
                 action_dim=int(cfg.shape_meta.action.shape[0]) if spec else int(cfg.action_dim),
                 obs_keys=spec, inputs=required_inputs(spec) if spec else None,
                 inference_steps=int(args.inference_steps) if is_diffusion else None,
                 warm_start=args.warm_start if is_diffusion else None,
-                ckpt=os.path.abspath(args.ckpt))
+                relative_action=relative, ckpt=os.path.abspath(args.ckpt),
+                guide=None if args.guide == "none" else dict(
+                    kind=args.guide, mode=args.guide_mode, clear=args.guide_clear, scale=args.guide_scale,
+                    max_step=args.guide_max_step, inner=args.guide_inner, last_k=args.guide_last_k,
+                    polish=args.guide_polish, smooth=args.guide_smooth, sweep=args.guide_sweep, w_cube=args.guide_w_cube, w_jerk=args.guide_w_jerk,
+                    rot=args.guide_rot))
     Ta = info["n_action_steps"]
     prev_naction = None     # last prediction, normalized (warm start); cleared by "reset"
+    guide_cost = None       # guidance.ClearanceCost for the current episode's boxes; set by "reset"
 
     # Warm-up pass (CUDA init/kernels) so the first real request isn't slow.
     with torch.no_grad():
@@ -262,7 +306,13 @@ def main():
         if req.get("cmd") == "reset":
             policy.reset()  # start-of-episode: clears recurrent state (no-op for diffusion policies)
             prev_naction = None
-            sock.send_pyobj({"ok": True})
+            guide_cost = None
+            boxes = req.get("guide") or []
+            if args.guide != "none" and boxes:
+                guide_cost = guidance.ClearanceCost(
+                    boxes, clear=args.guide_clear, sweep=args.guide_sweep, w_cube=args.guide_w_cube,
+                    w_jerk=args.guide_w_jerk, device=args.device)
+            sock.send_pyobj({"ok": True, "guided": guide_cost is not None, "n_boxes": len(boxes)})
             continue
         if req.get("cmd") != "act":
             sock.send_pyobj({"error": f"unknown cmd {req.get('cmd')!r}"})
@@ -283,14 +333,29 @@ def main():
         warm = None
         if args.warm_start > 0 and prev_naction is not None:
             warm = (warm_start_init(prev_naction, Ta), args.warm_start)
+        sampler, gstats = None, None
+        if guide_cost is not None and spec:     # image checkpoints (the proprio row anchors the chunk)
+            gstats = guidance.GuideStats()
+            ref_t = torch.as_tensor(np.asarray(req["obs"]["proprio"], np.float32)[-1:], device=args.device)
+            sampler = guidance.make_guided_sampler(
+                policy, guide_cost, ref_t, gstats, mode=args.guide_mode, last_k=args.guide_last_k,
+                n_inner=args.guide_inner, lr=args.guide_scale, max_step=args.guide_max_step,
+                guide_rot=args.guide_rot, relative=relative, polish=args.guide_polish,
+                smooth_sigma=args.guide_smooth)
         with torch.no_grad():
-            out = predict(policy, batch, warm)
+            out = predict(policy, batch, warm, sampler)
             if args.warm_start > 0:   # keep this prediction (normalized, full horizon) for the next query
                 prev_naction = policy.normalizer["action"].normalize(out["action_pred"])
         action = out["action"][0].cpu().numpy().astype(np.float32)
+        ref = np.asarray(req["obs"]["proprio"], dtype=np.float32)[-1] if relative else None
+        if relative:
+            action = to_absolute(action, ref)
         rep = {"action": action, "latency_s": time.perf_counter() - t0, "warm": warm is not None}
+        if gstats is not None:
+            rep["guide"] = gstats.as_dict()
         if "action_pred" in out:   # the full predicted horizon; from step To-1 on = "action" + the rest
-            rep["action_pred"] = out["action_pred"][0, To - 1:].cpu().numpy().astype(np.float32)
+            pred = out["action_pred"][0, To - 1:].cpu().numpy().astype(np.float32)
+            rep["action_pred"] = to_absolute(pred, ref) if relative else pred
         sock.send_pyobj(rep)
 
 

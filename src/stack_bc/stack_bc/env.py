@@ -2,7 +2,8 @@
 
 StackEnv caches the latest /joint_states and cube poses, exposes a snapshot of everything the
 recorder and oracle need (world-frame EE pose, measured gripper width, cube poses, full robot
-joint state), resets episodes to randomized cube placements, and checks stack success.
+joint state), resets episodes to randomized cube placements (and, in the cluttered station world, obstacle
+placements: stack_bc.clutter), and checks stack success.
 
 Everything is in sim time, taken from the /joint_states header stamps: StackEnv feeds each stamp
 into the runtime.StampClock it is given, and callers tick off that clock - never wall time.
@@ -40,6 +41,8 @@ class Snapshot:
     cube_pos: np.ndarray       # (N_CUBES, 3) world, task.CUBE_NAMES order
     cube_rot: np.ndarray       # (N_CUBES, 3, 3)
     marker_pos: np.ndarray = None   # (3,) stack-location marker center (marker world only)
+    # cluttered world only: {clutter.OBSTACLES name: 4x4 world pose, or None when parked off the table}
+    obstacles: dict = None
 
 
 def wait_for_topic(node, topic, msg_type, qos, timeout=15.0):
@@ -74,6 +77,8 @@ class StackEnv:
         self.width_gauge = WidthGauge(self.model)
         self.has_marker = has_marker(self.model)
         self.has_station = has_station(self.model)
+        self.has_clutter = has_clutter(self.model)
+        self._reach = None          # clutter.ReachChecker, built on first sample_scene
 
         self._lock = threading.Lock()
         self._joints, self._joints_stamp = None, None
@@ -115,7 +120,8 @@ class StackEnv:
             width=self.width_gauge(q_grip),
             cube_pos=np.stack([cubes[n][0] for n in task.CUBE_NAMES]),
             cube_rot=np.stack([cubes[n][1] for n in task.CUBE_NAMES]),
-            marker_pos=cubes[task.MARKER_NAME][0] if self.has_marker else None)
+            marker_pos=cubes[task.MARKER_NAME][0] if self.has_marker else None,
+            obstacles=live_obstacles(cubes) if self.has_clutter else None)
 
     # ---- episodes ----------------------------------------------------------------------------
 
@@ -146,18 +152,42 @@ class StackEnv:
                     return xy, yaw, m
         raise RuntimeError("could not place the marker; spawn region too small for MIN_CUBE_SPACING")
 
-    def reset_world(self, cube_xy, cube_yaw, marker_xy=None, timeout=10.0):
+    def sample_scene(self, rng):
+        """(cube xy, cube yaw, marker xy or None, obstacles or None) for a new episode. Outside the
+        cluttered world this is sample_layout (same rng draws: existing seeds reproduce); in it,
+        clutter.sample_clutter_layout with the ReachChecker (obstacles {name: (x, y, yaw) or None})."""
+        if not self.has_clutter:
+            return (*self.sample_layout(rng, self.has_marker), None)
+        from stack_bc import clutter
+        if self._reach is None:
+            self._reach = clutter.ReachChecker(model=self.model, urdf=self.urdf)
+        xy, yaw, marker_xy, poses, _ = clutter.sample_clutter_layout(rng, self._reach)
+        return xy, yaw, marker_xy, poses
+
+    def reset_world(self, cube_xy, cube_yaw, marker_xy=None, timeout=10.0, obstacles=None):
         """Atomic reset: robot to the "home" keyframe (arm + gripper open), cubes to the given
         poses at rest on the table, the marker (marker world) to marker_xy, all velocities zero.
-        The caller must already have commanded the arm controller to home, or JTC will drag the
-        arm back to its last setpoint."""
+        Cluttered world: obstacles {clutter.OBSTACLES name: (x, y, yaw) or None = parked off the
+        table}, resting on the table. The caller must already have commanded the arm controller to
+        home, or JTC will drag the arm back to its last setpoint."""
         if self.has_marker and marker_xy is None:
             raise ValueError("marker world: reset_world needs marker_xy")
+        if self.has_clutter != (obstacles is not None):
+            raise ValueError("reset_world: obstacles are required in the cluttered world and only there")
         req = ResetWorld.Request()
         req.keyframe = "home"
         poses = [(name, x, y, task.CUBE_REST_Z, yaw) for name, (x, y), yaw in zip(task.CUBE_NAMES, cube_xy, cube_yaw)]
         if self.has_marker:
             poses.append((task.MARKER_NAME, marker_xy[0], marker_xy[1], task.MARKER_Z, 0.0))
+        if obstacles is not None:
+            from stack_bc import clutter
+            for name in clutter.OBSTACLES:
+                pose = obstacles.get(name)
+                if pose is None:
+                    x, y, z = clutter.PARK[name]
+                    poses.append((name, x, y, z, 0.0))
+                else:
+                    poses.append((name, pose[0], pose[1], task.TABLE_TOP_Z + clutter.half_height(name), pose[2]))
         for name, x, y, z, yaw in poses:
             fj = FreeJointState()
             fj.name = name
@@ -180,6 +210,22 @@ def has_station(model):
     """Whether a compiled model is the DP-paper station world (dp_station_mujoco.xml: marker task +
     the paper's camera rig, identified by its policy front camera)."""
     return mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, task.STATION_FRONT_CAMERA) >= 0
+
+
+def has_clutter(model):
+    """Whether a compiled model is the cluttered station world (dp_station_clutter_mujoco.xml)."""
+    from stack_bc import clutter
+    return mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, clutter.WALL) >= 0
+
+
+def live_obstacles(free_poses):
+    """{obstacle: 4x4 world pose, or None when parked off the table} from {name: (pos, R)}."""
+    from stack_bc import clutter
+    out = {}
+    for name in clutter.OBSTACLES:
+        pos, R = free_poses[name]
+        out[name] = None if clutter.is_parked(pos) else rot.pose_matrix(pos, R)
+    return out
 
 
 def has_marker(model):

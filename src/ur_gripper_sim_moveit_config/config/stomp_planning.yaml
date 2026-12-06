@@ -1,0 +1,27 @@
+# STOMP pipeline (ros-jazzy-moveit-planners-stomp): stack_bc's "stomp" transit expert
+# (motion.TRANSIT_PROFILES, notes/multi_expert.md). Joint-space goals only - stack_bc solves IK for
+# the tip pose first. Values are moveit_configs_utils' default_configs/stomp_planning.yaml.
+planning_plugins:
+  - stomp_moveit/StompPlanner
+request_adapters:
+  - default_planning_request_adapters/ResolveConstraintFrames
+  - default_planning_request_adapters/ValidateWorkspaceBounds
+  - default_planning_request_adapters/CheckStartStateBounds
+  - default_planning_request_adapters/CheckStartStateCollision
+response_adapters:
+  - default_planning_response_adapters/AddTimeOptimalParameterization
+  - default_planning_response_adapters/ValidateSolution
+  - default_planning_response_adapters/DisplayMotionPath
+
+# STOMP reads its parameters FLAT in this pipeline's namespace (stomp.num_iterations, ...): until
+# 2026-11-20 they sat under a "stomp_moveit:" key and were silently ignored, so every STOMP result
+# before then ran on the plugin defaults - the values below (stomp_moveit_parameters.hpp), kept so
+# behaviour is unchanged. Verified: stomp.num_iterations=3 makes every plan fail.
+num_timesteps: 40
+num_iterations: 1000
+num_iterations_after_valid: 0
+num_rollouts: 15
+max_rollouts: 25
+exponentiated_cost_sensitivity: 2.0   # 2026-11-20 sweep: same pass rate, ~35% faster plans (recorder timing)
+control_cost_weight: 0.03
+delta_t: 0.1

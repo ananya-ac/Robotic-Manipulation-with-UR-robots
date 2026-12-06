@@ -14,6 +14,11 @@
                              #   DP-paper station world (world:=dp_station_mujoco.xml) and --wrist-images
       [--exec interp]        # execute through the paper's interpolation controller (teleop.py)
                              #   instead of MoveIt; needs --oracle obj_known
+      [--uniform-cubes]      # all cubes one colour, table / marker at the world's (no DR)
+      [--order nearest_marker]   # stack order from the layout, not random: base = the cube nearest
+                             #   the marker, then the next nearest (marker world)
+      [--noise]              # execution noise, clean actions recorded (teleop.py; needs --exec interp)
+      [--no-dwell]           # no still pauses after gripper moves / the test lift (oracle.py)
 
 Marker world (the tower is built on a randomized stack-location marker) is chosen by the sim:
   ros2 launch ur_bringup_sim robot_mujoco.launch.py world:=tabletop_marker_mujoco.xml
@@ -59,16 +64,17 @@ from stack_bc.executor import EEExecutor
 from stack_bc.gripper import WIDTH_OPEN
 from stack_bc.interpolation import InterpolationController
 from stack_bc.motion import MoveItMotion, PlanningFailure
-from stack_bc.oracle import OracleFailure, ScriptedStackOracle
+from stack_bc.oracle import EXPERT_PROFILES, OracleFailure, ScriptedStackOracle
 from stack_bc.oracle_unknown import PerceptionStackOracle
 from stack_bc.active_scan import ActiveScanner
 from stack_bc.perception_client import PerceptionClient
 from stack_bc.progress import ProgressBar, quiet_output
 from stack_bc.camera import CAMERA_SETTLE, DEPTH_TOPIC, FRONT_IMAGE_TOPIC, IMAGE_TOPIC, MAX_IMAGE_AGE, WristCamera
-from stack_bc.randomize import ColorRandomizer, sample_colors
+from stack_bc.randomize import ColorRandomizer, sample_colors, uniform_cube_colors
 from stack_bc.recorder import EpisodeBuffer, ReplayWriter
 from stack_bc.runtime import SimNode
 from stack_bc.scene_gt import GTScene
+from stack_bc.episode_check import MAX_LAYOUT_CHECKS, EpisodeChecker
 from stack_bc.scene_sensing import SceneManager
 from stack_bc.teleop import StreamedMotion
 
@@ -188,13 +194,16 @@ def scan_scene(sim, ex, scene):
     sim.sleep(SCAN_MOVE_TIME + 0.3)
 
 
-def home_and_reset(sim, env, motion, ex, rng, scene=None, scanner=None, colors=None, start_scan=False):
+def home_and_reset(sim, env, motion, ex, rng, scene=None, scanner=None, colors=None, start_scan=False,
+                   checker=None):
     """Reset the world (unrecorded). Returns (perceived, marker_xy). scanner (oracle_obj_unknown):
     multi-view scan instead of the plain octomap scan; perceived is its {name: Perceived}, else
     None. marker_xy: the stack-location marker's sampled xy (marker world), else None.
     colors: (randomize.ColorRandomizer, rgba) to apply after the reset (colour DR).
     start_scan (--wrist-images): finish at task.SCAN_Q, where the wrist camera sees the whole
-    spawn region, so the recorded episode's first frame is that overview."""
+    spawn region, so the recorded episode's first frame is that overview.
+    checker (cluttered world): an episode_check.EpisodeChecker; layouts it can't plan end to end
+    are re-sampled (up to MAX_LAYOUT_CHECKS) before the reset."""
     snap = env.snapshot()
     if np.max(np.abs(snap.q_arm - task.HOME_Q)) > 1e-3:
         ex.move_joints(task.HOME_Q, 2.5)  # unrecorded; see motion.py on why not MoveIt PTP
@@ -203,8 +212,22 @@ def home_and_reset(sim, env, motion, ex, rng, scene=None, scanner=None, colors=N
     else:
         ex.set_width(WIDTH_OPEN, force=True)
         sim.sleep(0.5)
-    xy, yaw, marker_xy = env.sample_layout(rng, env.has_marker)
-    env.reset_world(xy, yaw, marker_xy)
+    found = None
+    for attempt in range(MAX_LAYOUT_CHECKS if checker is not None else 1):
+        try:
+            xy, yaw, marker_xy, obstacles = env.sample_scene(rng)   # obstacles: cluttered world only
+        except RuntimeError as exc:        # clutter sampler's try cap: draw again from the same rng
+            print(f"[layout] sample {attempt + 1} re-sampled: {exc}", flush=True)
+            continue
+        found = (xy, yaw, marker_xy, obstacles)
+        why = None if checker is None or obstacles is None else checker.check(xy, yaw, marker_xy, obstacles)
+        if why is None:
+            break
+        print(f"[layout] sample {attempt + 1} re-sampled: {why}", flush=True)
+    if found is None:
+        raise RuntimeError("could not sample a cluttered layout")
+    xy, yaw, marker_xy, obstacles = found
+    env.reset_world(xy, yaw, marker_xy, obstacles=obstacles)
     if colors is not None:
         colors[0].apply(colors[1])
     motion.forget()
@@ -221,26 +244,44 @@ def home_and_reset(sim, env, motion, ex, rng, scene=None, scanner=None, colors=N
     return None, marker_xy
 
 
+def stack_order_nearest_marker(cube_pos, marker_xy):
+    """--order nearest_marker: cube indices by xy distance to the marker, nearest first (the base).
+    The policy can see this order (identical cubes, one rule); a random order it cannot."""
+    d = np.linalg.norm(np.asarray(cube_pos)[:, :2] - np.asarray(marker_xy)[None, :2], axis=1)
+    return [int(i) for i in np.argsort(d)]
+
+
 def run_episode(sim, env, motion, ex, seed, scene=None, scanner=None, perception=None, transit="lin",
-                randomizer=None, camera=None, front=None, teleop=None):
+                randomizer=None, camera=None, front=None, teleop=None, fixed_rgba=None, order_rule="random",
+                dwell=True, expert=None, checker=None):
     """teleop: a teleop.StreamedMotion -> --exec interp (the oracle's moves are streamed through
-    its interpolation controller, reset here to the episode's start pose).
+    its interpolation controller, reset here to the episode's start pose; with teleop.noise, its
+    noise is drawn from the episode's own rng stream [seed, 2]).
     randomizer: a randomize.ColorRandomizer -> colour DR, with colours drawn from their own rng
-    stream ([seed, 1]), so layouts and stack orders are the same with or without DR.
+    stream ([seed, 1]), so layouts and stack orders are the same with or without DR; with
+    fixed_rgba (--uniform-cubes), those colours instead, every episode.
+    order_rule: "random" (rng permutation) or "nearest_marker" (stack_order_nearest_marker).
+    dwell: the oracle's still pauses (ScriptedStackOracle dwell).
+    expert: an oracle.ExpertProfile (collect --expert; None = nominal).
     camera: a camera.WristCamera -> wrist images recorded every tick; episodes start at SCAN_Q.
     front: a camera.WristCamera on the station's front camera -> also recorded every tick."""
     rng = np.random.default_rng(seed)
-    rgba = sample_colors(np.random.default_rng([seed, 1])) if randomizer is not None else None
+    rgba = None
+    if randomizer is not None:
+        rgba = fixed_rgba if fixed_rgba is not None else sample_colors(np.random.default_rng([seed, 1]))
     scan_error, marker_xy = None, None
     try:
         perceived, marker_xy = home_and_reset(sim, env, motion, ex, rng, scene, scanner,
                                               (randomizer, rgba) if randomizer is not None else None,
-                                              start_scan=camera is not None)
+                                              start_scan=camera is not None, checker=checker)
     except (RuntimeError, PlanningFailure) as exc:
         if scanner is None:
             raise
         perceived, scan_error = {}, exc        # the episode fails below; the run continues
     order = [int(i) for i in rng.permutation(task.N_CUBES)]   # after sample_layout: same seeds -> same episodes
+    obstacles0 = env.snapshot().obstacles      # cluttered world: settled poses, to detect a demo hitting one
+    if order_rule == "nearest_marker":
+        order = stack_order_nearest_marker(env.snapshot().cube_pos, marker_xy)
     extra_meta = {}
     if marker_xy is not None:
         extra_meta["episode_target"] = np.asarray(marker_xy, dtype=np.float64)
@@ -252,8 +293,9 @@ def run_episode(sim, env, motion, ex, seed, scene=None, scanner=None, perception
             snap = env.snapshot()
             ex.sync(snap.q_arm, snap.ee)
             teleop.ctrl.reset(snap.ee, sim.now())
-            teleop.reset(snap.ee)
-        oracle = ScriptedStackOracle(sim, env, motion if teleop is None else teleop, ex, scene, transit=transit)
+            teleop.reset(snap.ee, rng=np.random.default_rng([seed, 2]) if teleop.noise else None)
+        oracle = ScriptedStackOracle(sim, env, motion if teleop is None else teleop, ex, scene, transit=transit,
+                                     dwell=dwell, expert=expert)
         rec = TickRecorder(sim, env, motion, ex, buf, camera=camera, front=front, teleop=teleop)
     else:
         oracle = PerceptionStackOracle(sim, env, motion, ex, scene, perception, perceived)
@@ -284,6 +326,12 @@ def run_episode(sim, env, motion, ex, seed, scene=None, scanner=None, perception
         rec.stop()
     if sim.now() - t_start > MAX_EPISODE_TIME:
         success, reason = False, "episode too long"
+    if obstacles0 is not None:
+        from stack_bc.clutter import disturbance, disturbed
+        obstacles1 = env.snapshot().obstacles
+        if disturbed(obstacles0, obstacles1):
+            dp, dt = disturbance(obstacles0, obstacles1)
+            success, reason = False, f"obstacle disturbed (moved {dp * 100:.1f} cm, tilted {np.degrees(dt):.0f} deg); {reason}"
     if rec.error is not None:
         success, reason = False, f"recorder crashed: {rec.error!r}"
     elif rec.irregular > MAX_IRREGULAR_TICKS:
@@ -329,12 +377,42 @@ def main():
                         help="arm execution: moveit (MoveIt executes each planned move) or interp (plans streamed "
                         "as 10 Hz waypoints through the paper's interpolation controller, as evaluate --exec "
                         "interp runs the policy; see teleop.py); needs --oracle obj_known")
+    parser.add_argument("--uniform-cubes", action="store_true",
+                        help="all cubes one colour (the world's red), table and marker at the world's colours, "
+                        "applied every episode through mujoco_dr_plugin and stored in meta/episode_rgba "
+                        "(also undoes colours a DR run left in the live sim); excludes --randomize-colors")
+    parser.add_argument("--order", choices=("random", "nearest_marker"), default="random",
+                        help="stack order: random (seeded permutation) or nearest_marker (base = the cube "
+                        "nearest the marker, then the next nearest - observable, unlike a random order; "
+                        "needs the marker world)")
+    parser.add_argument("--noise", action="store_true",
+                        help="execution noise injection: perturb the executed waypoints, record the clean "
+                        "expert targets as actions (teleop.py; needs --exec interp)")
+    parser.add_argument("--check-experts", default=None,
+                        help="cluttered world: comma-separated oracle.EXPERT_PROFILES names that must ALL plan a "
+                        "layout end to end before it is used (episode_check.py; default: the --expert itself). "
+                        "Use the whole pool so every expert's demos cover the same layouts")
+    parser.add_argument("--keep-failed", action="store_true",
+                        help="also write failed attempts (with a reason) to <out>_failed.zarr, for diagnosis; "
+                        "the demo dataset itself stays successes-only")
+    parser.add_argument("--no-dwell", action="store_true",
+                        help="no still pauses: the gripper counts as stopped after one still tick, and the "
+                        "grasp gate reads the cube right after the test lift (oracle.py)")
+    parser.add_argument("--expert", choices=tuple(EXPERT_PROFILES), default="nominal",
+                        help="expert style (oracle.EXPERT_PROFILES, notes/multi_expert.md): nominal (the v2 "
+                        "demos) or fast (quick transits, 6 cm hover, fast descents); nominal_rrtstar / "
+                        "nominal_stomp (nominal speeds, other "
+                        "transit planner); needs --transit ompl, stored in attrs['expert']")
     parser.add_argument("--verbose", action="store_true",
                         help="print everything (MoveIt, ROS, per-episode lines) to the terminal instead of "
                         "a progress bar; by default all of that goes to --log")
     parser.add_argument("--log", default=None,
                         help="log file for the full output when not --verbose (default: <out>.log, appended)")
     args = parser.parse_args()
+    if args.uniform_cubes and args.randomize_colors:
+        parser.error("--uniform-cubes and --randomize-colors exclude each other")
+    if args.noise and args.exec_mode != "interp":
+        parser.error("--noise needs --exec interp")
     if args.wrist_depth and not args.wrist_images:
         parser.error("--wrist-depth needs --wrist-images")
     if args.front_images and not args.wrist_images:
@@ -345,6 +423,9 @@ def main():
         parser.error("--wrist-images needs --oracle obj_known --transit ompl")
     if args.exec_mode == "interp" and args.oracle != "obj_known":
         parser.error("--exec interp needs --oracle obj_known")
+    if args.expert != "nominal" and (args.oracle != "obj_known" or args.transit != "ompl"):
+        parser.error("--expert needs --oracle obj_known --transit ompl")
+    expert = EXPERT_PROFILES[args.expert] if args.transit == "ompl" and args.oracle == "obj_known" else None
     max_attempts = args.max_attempts or 2 * args.episodes
 
     out = os.path.expanduser(args.out)
@@ -368,22 +449,37 @@ def main():
                      "--scene sensors only")
     if args.front_images and not env.has_station:
         parser.error("--front-images needs the DP-paper station world (launch with world:=dp_station_mujoco.xml)")
+    if args.order == "nearest_marker" and not env.has_marker:
+        parser.error("--order nearest_marker needs the marker world (or the station world)")
     writer = ReplayWriter(out, oracle=args.oracle, transit=args.transit if args.oracle == "obj_known" else None,
                           marker="on" if env.has_marker else "off",
-                          dr="colors" if args.randomize_colors else "none",
+                          dr="colors" if args.randomize_colors else "uniform_cubes" if args.uniform_cubes else "none",
+                          order=args.order, noise="on" if args.noise else "off",
+                          dwell="off" if args.no_dwell else "on",
                           images=("wrist_rgb,front_rgb" if args.front_images else "wrist_rgb") if args.wrist_images
                           else "none",
                           start="scan" if args.wrist_images else "home",
                           depth="wrist_depth" if args.wrist_depth else "none",
-                          station="dp" if env.has_station else "off", exec_mode=args.exec_mode)
+                          station="dp" if env.has_station else "off", exec_mode=args.exec_mode,
+                          expert=expert.name if expert is not None else None,
+                          clutter="on" if env.has_clutter else "off")
     writer.truncate_partial()
     seed = int(writer.root.attrs.get("next_seed", args.seed))
+    failed_writer, failed_reasons = None, []
+    if args.keep_failed:
+        failed_path = out.rstrip("/")[:-5] + "_failed.zarr" if out.rstrip("/").endswith(".zarr") else out + "_failed"
+        failed_writer = ReplayWriter(failed_path, **{k: writer.root.attrs[k] for k in ReplayWriter.TAGS
+                                                    if k in writer.root.attrs and k != "exec"},
+                                     exec_mode=writer.root.attrs.get("exec"))
+        failed_writer.truncate_partial()
+        failed_reasons = list(failed_writer.root.attrs.get("failure_reasons", []))
 
     ex = EEExecutor(sim.node, env.kin, dt=DT)
     ex.wait_for_servers()
     if not sim.wait_for(env.ready, 10.0):
         raise RuntimeError("no /joint_states or cube poses")
-    randomizer = ColorRandomizer(sim.node) if args.randomize_colors else None
+    randomizer = ColorRandomizer(sim.node) if args.randomize_colors or args.uniform_cubes else None
+    fixed_rgba = uniform_cube_colors() if args.uniform_cubes else None
     camera = None
     if args.wrist_images:
         camera = WristCamera(sim.node, depth=args.wrist_depth)
@@ -402,7 +498,17 @@ def main():
         scene = GTScene(env, motion.scene_monitor, env.urdf)
     teleop = None
     if args.exec_mode == "interp":
-        teleop = StreamedMotion(sim, env, motion, InterpolationController(ex), dt=DT)
+        teleop = StreamedMotion(sim, env, motion, InterpolationController(ex), dt=DT, noise=args.noise)
+    checker = None
+    if env.has_clutter and isinstance(scene, GTScene):
+        motion.detour_world = scene.world      # detour transit profiles route around its obstacles
+    if env.has_clutter and isinstance(scene, GTScene) and teleop is not None:
+        names = [n.strip() for n in args.check_experts.split(",")] if args.check_experts else None
+        if names and any(n not in EXPERT_PROFILES for n in names):
+            parser.error(f"--check-experts: unknown expert in {names}")
+        checker = EpisodeChecker(motion, teleop, scene.world, env.kin,
+                                 [EXPERT_PROFILES[n] for n in names] if names else (expert or EXPERT_PROFILES["nominal"]))
+        writer.root.attrs["layout_check"] = names or [(expert or EXPERT_PROFILES["nominal"]).name]
     perception = scanner = None
     if args.oracle == "obj_unknown":
         perception = PerceptionClient(sim.node)
@@ -418,15 +524,22 @@ def main():
             progress.start_episode(seed)
         buf, success, reason, order, rec, extra_meta = run_episode(
             sim, env, motion, ex, seed, scene, scanner, perception, transit=args.transit, randomizer=randomizer,
-            camera=camera, front=front, teleop=teleop)
+            camera=camera, front=front, teleop=teleop, fixed_rgba=fixed_rgba, order_rule=args.order,
+            dwell=not args.no_dwell, expert=expert, checker=checker)
         attempts += 1
         timing = f" [{rec.irregular} off-slot ticks, worst {rec.worst * 1000:.0f} ms]" if rec.irregular else ""
+        if args.noise:
+            timing += f" [noise: {teleop.perturbed_moves} moves perturbed]"
         if camera is not None:
             timing += (f" [{'wrist+front' if front is not None else 'wrist'} frames: {rec.stale_images} stale, "
                        f"worst age {rec.worst_image_age * 1000:.0f} ms]")
         if success:
             writer.append_episode(buf.arrays(), True, seed, order, extra_meta)
             added += 1
+        elif failed_writer is not None and len(buf):
+            failed_writer.append_episode(buf.arrays(), False, seed, order, extra_meta)
+            failed_reasons.append(f"seed {seed}: {reason}")
+            failed_writer.root.attrs["failure_reasons"] = failed_reasons
         writer.root.attrs["next_seed"] = seed + 1  # after the episode is committed (or dropped)
         print(f"seed {seed} order {order}: {'OK  ' if success else 'FAIL'} {len(buf)} steps "
               f"({time.time() - t0:.0f}s wall) {reason}{timing}  "

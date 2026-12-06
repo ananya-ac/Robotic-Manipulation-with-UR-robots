@@ -63,6 +63,19 @@ def sample_colors(rng, max_tries=1000):
     raise RuntimeError("could not sample colours satisfying the contrast constraints")
 
 
+# The worlds' own material colours (dp_station_mujoco.xml / tabletop_marker_mujoco.xml), RGB.
+WORLD_RGB = {"cube_red": (0.8, 0.1, 0.1), "cube_green": (0.1, 0.7, 0.1), "cube_blue": (0.1, 0.1, 0.8),
+             "table_wood": (0.55, 0.4, 0.28), "stack_marker": (1.0, 1.0, 1.0)}
+
+
+def uniform_cube_colors(cube_rgb=WORLD_RGB["cube_red"]):
+    """(len(COLOR_SLOTS), 4) RGBA (collect --uniform-cubes): every cube cube_rgb, table and marker
+    at the world's colours. Applied every episode like sampled colours - which also undoes any
+    colours an earlier DR run left in the live sim - and recorded the same way (meta/episode_rgba)."""
+    rgb = [cube_rgb if slot.startswith("cube") else WORLD_RGB[mat] for slot, mat in COLOR_SLOTS]
+    return np.hstack([np.array(rgb, dtype=float), np.ones((len(rgb), 1))]).astype(np.float32)
+
+
 class ColorRandomizer:
     """Client for mujoco_dr_plugin's set_colors service."""
 

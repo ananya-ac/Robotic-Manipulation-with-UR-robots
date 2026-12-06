@@ -5,7 +5,8 @@ With `collect --scene sensors`, the collision world comes from the octomap that
 builds: that move_group owns the occupancy map monitor, and moveit_py mirrors its scene by
 listening to /monitored_planning_scene. moveit_py can't build the octomap itself (MoveItCpp starts
 its world-geometry monitor without the octomap monitor). Keep the pipelines here and in
-ur_moveit.launch.py in step (both load OMPL + Pilz).
+ur_moveit.launch.py in step (both load OMPL + Pilz + STOMP + CHOMP), and moveit_cpp.yaml's
+planning_pipelines.pipeline_names (MoveItCpp loads only the pipelines named there).
 """
 
 import os
@@ -16,6 +17,8 @@ from moveit_configs_utils import MoveItConfigsBuilder
 
 MOVEIT_PKG = "ur_gripper_sim_moveit_config"
 MONITORED_SCENE_TOPIC = "/monitored_planning_scene"   # move_group's published scene
+# stomp: the multi-expert transit planner (motion.TRANSIT_PROFILES; needs moveit-planners-stomp).
+PIPELINES = ["ompl", "pilz_industrial_motion_planner", "stomp", "chomp"]
 
 
 def build_moveit_config(robot_description: str):
@@ -34,7 +37,7 @@ def build_moveit_config(robot_description: str):
             .robot_description_kinematics(file_path=os.path.join(cfg, "kinematics.yaml"))
             .joint_limits(file_path=os.path.join(cfg, "joint_limits.yaml"))
             .trajectory_execution(file_path=os.path.join(cfg, "moveit_controllers_robotiq_2f85.yaml"))
-            .planning_pipelines(pipelines=["ompl", "pilz_industrial_motion_planner"], default_planning_pipeline="ompl")
+            .planning_pipelines(pipelines=PIPELINES, default_planning_pipeline="ompl")
             .pilz_cartesian_limits(file_path=os.path.join(cfg, "pilz_cartesian_limits.yaml"))
             .moveit_cpp(file_path=os.path.join(cfg, "moveit_cpp.yaml"))
             .to_moveit_configs()
@@ -52,6 +55,18 @@ def moveit_py_params(robot_description: str, mirror_scene: bool = False, offline
     planning scene monitor"); the state monitor listens on an unused topic so a sim running
     alongside can't overwrite the start states set per request."""
     config = build_moveit_config(robot_description).to_dict()
+    # Experiments: STACK_BC_MOVEIT_OVERRIDES='{"stomp.stomp_moveit.num_iterations": 200}' sets dotted
+    # keys of this dict (e.g. a planner-parameter sweep) without editing the shared config files.
+    overrides = os.environ.get("STACK_BC_MOVEIT_OVERRIDES")
+    if overrides:
+        import json
+        for key, value in json.loads(overrides).items():
+            node = config
+            *path, leaf = key.split(".")
+            for k in path:
+                node = node[k]
+            node[leaf] = value       # may create the key (e.g. a parameter the YAML doesn't set)
+            print(f"[moveit_config] override {key} = {value}", flush=True)
     if offline:
         config["use_sim_time"] = False
         options = config["planning_scene_monitor_options"]

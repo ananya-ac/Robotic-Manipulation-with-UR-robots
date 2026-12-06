@@ -19,7 +19,8 @@
 #                         `collect --scene sensors` plans against this scene (its moveit_py
 #                         mirrors /monitored_planning_scene), so run this alongside collection.
 #
-# Pipelines: OMPL (default) + Pilz (LIN/PTP/CIRC) - Pilz is what stack_bc's oracle plans with.
+# Pipelines: OMPL (default) + Pilz (LIN/PTP/CIRC) - Pilz is what stack_bc's oracle plans with -
+# + STOMP (stack_bc's multi-expert transits; keep in step with stack_bc/moveit_config.py).
 #
 # Self-contained: planning pipelines / kinematics / joint_limits are vendored under config/ so
 # they can be customized. The gripper is a MoveIt planning group + end_effector; per-gripper
@@ -62,7 +63,8 @@ def launch_setup(context, *args, **kwargs):
         .robot_description_kinematics(file_path=os.path.join(cfg, "kinematics.yaml"))
         .joint_limits(file_path=os.path.join(cfg, "joint_limits.yaml"))
         .trajectory_execution(file_path=controllers)
-        .planning_pipelines(pipelines=["ompl", "pilz_industrial_motion_planner"], default_planning_pipeline="ompl")
+        .planning_pipelines(pipelines=["ompl", "pilz_industrial_motion_planner", "stomp", "chomp"],
+                            default_planning_pipeline="ompl")
         .pilz_cartesian_limits(file_path=os.path.join(cfg, "pilz_cartesian_limits.yaml"))
     )
     if sensors:

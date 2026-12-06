@@ -17,8 +17,9 @@
 # OMPL-planned descent was found live to swing the gripper into the cube off-axis and knock
 # it over, matching the exact failure mode MoveIt's own pick-and-place tutorials/moveit_grasps
 # use Cartesian/Pilz-LIN specifically to avoid).
+# stomp: stack_bc's trajectory-optimization transit expert (notes/multi_expert.md).
 planning_pipelines:
-  pipeline_names: ["ompl", "pilz_industrial_motion_planner"]
+  pipeline_names: ["ompl", "pilz_industrial_motion_planner", "stomp", "chomp"]
 
 plan_request_params:
   planning_time: 5.0

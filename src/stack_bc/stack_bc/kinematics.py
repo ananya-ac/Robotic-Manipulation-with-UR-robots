@@ -80,6 +80,13 @@ class ArmKinematics:
         pos, quat = matrix_to_pose(self.T_base_world @ T_world)
         return self.ik(pos, quat, seed)
 
+    def ik_world_branch(self, T_world, seed, ref):
+        """The IK branch (shoulder / elbow / wrist configuration) nearest ref, each joint at its 2pi
+        representative nearest seed: a goal in ref's arm configuration that needs no extra wrist
+        turns from seed. None if unreachable."""
+        q = self.ik_world(T_world, ref)
+        return None if q is None else self._nearest_representative(q, np.asarray(seed, dtype=float))
+
     def ik_all(self, pos, quat_xyzw):
         """All exact IK branches (each unwrapped to lie within joint limits), possibly empty."""
         T = transformations.pose_to_transform(np.concatenate([pos, quat_xyzw]))

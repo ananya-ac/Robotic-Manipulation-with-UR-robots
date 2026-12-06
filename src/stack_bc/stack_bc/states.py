@@ -29,6 +29,10 @@ MARKER_WORLD = "tabletop_marker_mujoco.xml"
 # Same qpos layout as the marker world; the wrist camera has fovy 42.5 there (scene.camera_fovy_for).
 STATION_SCENE_DIR = DEFAULT_OUT + "_dp_station"
 STATION_WORLD = "dp_station_mujoco.xml"
+# Cluttered station (worlds/dp_station_clutter_mujoco.xml, stack_bc.clutter): the station + a wall and
+# two posts as free bodies, so its qpos is 21 longer.
+CLUTTER_SCENE_DIR = DEFAULT_OUT + "_dp_station_clutter"
+CLUTTER_WORLD = "dp_station_clutter_mujoco.xml"
 
 
 def offline_robot(scene_dir=DEFAULT_OUT, world="tabletop_mujoco.xml"):
@@ -43,10 +47,13 @@ def offline_robot(scene_dir=DEFAULT_OUT, world="tabletop_mujoco.xml"):
 
 
 def dataset_model(root):
-    """(MjModel, URDF) matching a stack_bc zarr's world, from its tags: the DP-paper station world
+    """(MjModel, URDF) matching a stack_bc zarr's world, from its tags: the cluttered station
+    (attrs clutter="on"), the DP-paper station world
     (attrs station="dp"; different wrist camera fovy + the extra cameras), the marker world
     (marker="on"), else the plain tabletop. Checks the qpos width against the model."""
-    if root.attrs.get("station", "off") == "dp":
+    if root.attrs.get("clutter", "off") == "on":
+        model, urdf = offline_robot(CLUTTER_SCENE_DIR, CLUTTER_WORLD)
+    elif root.attrs.get("station", "off") == "dp":
         model, urdf = offline_robot(STATION_SCENE_DIR, STATION_WORLD)
     elif root.attrs.get("marker", "off") == "on":
         model, urdf = offline_robot(MARKER_SCENE_DIR, MARKER_WORLD)

@@ -26,6 +26,26 @@ Images are copied into memory still compressed (zarr MemoryStore, no recompressi
 sample, as diffusion_policy's real-world datasets do. Normalization: image keys (colour and depth
 alike, already in [0, 1]) by the image range normalizer; proprio and action range-scaled to [-1, 1]
 except rot6d dims (identity), as stack_lowdim_dataset.
+
+DAgger aggregation (stack_bc.dagger rollouts; extra_zarr_paths):
+  extra_zarr_paths  further datasets (each with data/label_mask) sampled alongside zarr_path, every
+                    one in its own in-memory ReplayBuffer (images stay compressed; no re-encoding)
+  label windows     from an extra dataset only windows whose CURRENT step (n_obs_steps - 1) is an
+                    expert label are sampled, so the observation history may come from the policy's
+                    own states (that is the point) while the action targets are the expert's; each
+                    sample carries "action_mask" (horizon,) = label_mask of its action steps (all
+                    ones for zarr_path), which stack_dp.masked_policy multiplies into the loss
+  extra_repeat      each extra dataset's windows are listed this many times per epoch (oversampling
+                    the scarce corrections against the 300 demos); extras are train-only (validation
+                    stays zarr_path's val split), and their episode_success is ignored
+  normalizer_ckpt   a diffusion_policy checkpoint whose normalizer get_normalizer() returns instead of
+                    fitting one: fine-tuning keeps the input / output scales the weights were trained
+                    under (stack_dp.finetune_workspace)
+
+relative_action=True: each window's action chunk is expressed relative to the measured tip pose
+(proprio) at its current observation step, n_obs_steps - 1 (stack_dp.relative); the normalizer is
+fit on those relative chunks. Proprio stays absolute. policy_server.py converts the predictions back
+around the proprio it is sent, so the eval client is unchanged.
 """
 
 import copy
@@ -44,6 +64,7 @@ from diffusion_policy.dataset.base_dataset import BaseImageDataset
 from diffusion_policy.model.common.normalizer import LinearNormalizer
 
 from stack_dp.depth import depth_unit
+from stack_dp.relative import all_relative_windows, to_relative
 from stack_dp.stack_lowdim_dataset import ACTION_ROT6D_DIMS, _range_except
 
 register_codecs(verbose=False)
@@ -75,8 +96,16 @@ class StackImageDataset(BaseImageDataset):
                  n_obs_steps=None,
                  seed=42,
                  val_ratio=0.0,
-                 max_train_episodes=None):
+                 max_train_episodes=None,
+                 relative_action=False,
+                 extra_zarr_paths=None,
+                 extra_repeat=1,
+                 normalizer_ckpt=None):
         super().__init__()
+        self.normalizer_ckpt = normalizer_ckpt
+        if relative_action and n_obs_steps is None:
+            raise ValueError("relative_action needs n_obs_steps (the reference is the last obs step)")
+        self.relative_action = relative_action
         obs_meta = shape_meta["obs"]
         unknown = set(obs_meta) - set(OBS_IMAGE_KEYS) - set(OBS_LOWDIM_KEYS)
         if unknown:
@@ -127,6 +156,45 @@ class StackImageDataset(BaseImageDataset):
         self.pad_after = pad_after
         self.n_obs_steps = n_obs_steps
 
+        # Sources: 0 = zarr_path, then the DAgger extras; each (replay buffer, sampler, episode ends,
+        # context frames or None, labelled). _index rows: (source, window index in its sampler).
+        self.sources = [(self.replay_buffer, self.sampler, self.episode_ends,
+                         getattr(self, "context_frames", None), False)]
+        for path in extra_zarr_paths or []:
+            self.sources.append(self._extra_source(path, obs_meta))
+        rows = [np.column_stack([np.zeros(len(self.sampler), np.int64), np.arange(len(self.sampler))])]
+        for k, src in enumerate(self.sources[1:], start=1):
+            r = np.column_stack([np.full(len(src[1]), k, np.int64), np.arange(len(src[1]))])
+            rows.append(np.tile(r, (int(extra_repeat), 1)))
+        self._index = np.concatenate(rows).reshape(-1, 2)
+
+    def _extra_source(self, path, obs_meta):
+        """A DAgger dataset: all its episodes, windows restricted to labelled current steps."""
+        root = zarr.open(path, "r")
+        if "label_mask" not in root["data"]:
+            raise ValueError(f"{path} has no data/label_mask (not a stack_bc.dagger dataset)")
+        missing = [a for a in self.arrays if a not in root["data"]]
+        if missing:
+            raise ValueError(f"{path} lacks data/{missing}")
+        keys = self.arrays + ["label_mask"]
+        rb = ReplayBuffer.copy_from_path(path, store=zarr.MemoryStore(), keys=keys)
+        sampler = SequenceSampler(replay_buffer=rb, sequence_length=self.horizon, pad_before=self.pad_before,
+                                  pad_after=self.pad_after, keys=keys, key_first_k=self.key_first_k,
+                                  episode_mask=np.ones(rb.n_episodes, dtype=bool))
+        label = np.asarray(rb["label_mask"][:], dtype=bool)
+        cur = self.n_obs_steps - 1 if self.n_obs_steps is not None else 0
+        idx = sampler.indices      # (N, 4): buffer_start, buffer_end, sample_start, sample_end
+        buf_cur = np.clip(idx[:, 0] + cur - idx[:, 2], idx[:, 0], idx[:, 1] - 1)
+        sampler.indices = idx[label[buf_cur]]
+        ends = np.asarray(rb.episode_ends[:])
+        context = None
+        if "wrist_context" in obs_meta:
+            starts = np.concatenate([[0], ends[:-1]])
+            context = np.stack([rb[RGB_ARRAY][int(s)] for s in starts])
+        print(f"[StackImageDataset] {path}: {rb.n_episodes} episodes, {int(label.sum())}/{len(label)} labelled "
+              f"ticks, {len(sampler)} windows", flush=True)
+        return rb, sampler, ends, context, True
+
     def get_validation_dataset(self):
         val_set = copy.copy(self)
         val_set.sampler = SequenceSampler(
@@ -134,11 +202,31 @@ class StackImageDataset(BaseImageDataset):
             pad_after=self.pad_after, keys=self.arrays, key_first_k=self.key_first_k,
             episode_mask=self.val_mask)
         val_set.train_mask = self.val_mask
+        val_set.sources = [(self.replay_buffer, val_set.sampler, self.episode_ends,
+                            getattr(self, "context_frames", None), False)]
+        val_set._index = np.column_stack([np.zeros(len(val_set.sampler), np.int64), np.arange(len(val_set.sampler))])
         return val_set
 
     def get_normalizer(self, **kwargs) -> LinearNormalizer:
+        if self.normalizer_ckpt:
+            return load_ckpt_normalizer(self.normalizer_ckpt)
         normalizer = LinearNormalizer()
-        normalizer["action"] = _range_except(self.replay_buffer["action"][:], ACTION_ROT6D_DIMS)
+        actions = self.replay_buffer["action"][:]
+        if self.relative_action:
+            actions = all_relative_windows(actions, self.replay_buffer["state"][:, :PROPRIO_DIM], self.episode_ends,
+                                           self.n_obs_steps, self.horizon)
+        extra = []
+        for rb, _, ends, _, _ in self.sources[1:]:
+            label = np.asarray(rb["label_mask"][:], dtype=bool)
+            a = rb["action"][:]
+            if self.relative_action:      # rows ordered (current step, horizon): keep labelled current steps
+                a = all_relative_windows(a, rb["state"][:, :PROPRIO_DIM], ends, self.n_obs_steps, self.horizon)
+                extra.append(a.reshape(len(label), self.horizon, -1)[label].reshape(-1, a.shape[-1]))
+            else:
+                extra.append(a[label])
+        if extra:
+            actions = np.concatenate([actions] + extra)
+        normalizer["action"] = _range_except(actions, ACTION_ROT6D_DIMS)
         normalizer["proprio"] = _range_except(self.replay_buffer["state"][:, :PROPRIO_DIM], PROPRIO_ROT6D_DIMS)
         for key in self.obs_keys:
             normalizer[key] = get_image_range_normalizer()
@@ -148,10 +236,12 @@ class StackImageDataset(BaseImageDataset):
         return torch.from_numpy(self.replay_buffer["action"][:])
 
     def __len__(self) -> int:
-        return len(self.sampler)
+        return len(self._index)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        sample = self.sampler.sample_sequence(idx)
+        source, local = (int(v) for v in self._index[idx])
+        _, sampler, episode_ends, context_frames, labelled = self.sources[source]
+        sample = sampler.sample_sequence(local)
         T_slice = slice(self.n_obs_steps)          # all steps when n_obs_steps is None
         obs = {"proprio": sample["state"][T_slice, :PROPRIO_DIM].astype(np.float32)}       # (To, 10)
         rgb = rgb_chw(sample[RGB_ARRAY][T_slice]) if RGB_ARRAY in sample else None          # (To, 3, H, W)
@@ -167,9 +257,26 @@ class StackImageDataset(BaseImageDataset):
                 obs[key] = rgb_chw(sample[array][T_slice])                                    # (To, 3, H, W)
         if "wrist_context" in self.obs_keys:
             # The window's episode: its first buffer index lies inside it (padding repeats inside too).
-            buffer_start = self.sampler.indices[idx][0]
-            episode = int(np.searchsorted(self.episode_ends, buffer_start, side="right"))
-            frame = rgb_chw(self.context_frames[episode])
+            buffer_start = sampler.indices[local][0]
+            episode = int(np.searchsorted(episode_ends, buffer_start, side="right"))
+            frame = rgb_chw(context_frames[episode])
             obs["wrist_context"] = np.repeat(frame[None], len(obs["proprio"]), axis=0)     # (To, 3, H, W)
-        data = {"obs": obs, "action": sample["action"].astype(np.float32)}
+        action = sample["action"].astype(np.float32)
+        if self.relative_action:      # relative to the measured pose at the current obs step
+            action = to_relative(action, obs["proprio"][-1])
+        # action_mask: which action steps are training targets (DAgger: expert-labelled ones only)
+        mask = sample["label_mask"].astype(np.float32) if labelled else np.ones(len(action), np.float32)
+        data = {"obs": obs, "action": action, "action_mask": mask}
         return dict_apply(data, torch.from_numpy)
+
+
+def load_ckpt_normalizer(path):
+    """The LinearNormalizer stored in a diffusion_policy checkpoint (its EMA model's, else the model's)."""
+    import dill
+    payload = torch.load(open(path, "rb"), pickle_module=dill, map_location="cpu")
+    sds = payload["state_dicts"]
+    sd = sds["ema_model"] if "ema_model" in sds else sds["model"]
+    prefix = "normalizer."
+    normalizer = LinearNormalizer()
+    normalizer.load_state_dict({k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)})
+    return normalizer

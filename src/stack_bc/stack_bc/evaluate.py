@@ -61,7 +61,7 @@ import zmq
 from stack_bc import rotations as rot
 from stack_bc import spaces, task
 from stack_bc.camera import CAMERA_SETTLE, DEPTH_TOPIC, FRONT_IMAGE_TOPIC, IMAGE_TOPIC, MAX_IMAGE_AGE, WristCamera
-from stack_bc.env import StackEnv, has_marker, stack_success
+from stack_bc.env import StackEnv, has_clutter, has_marker, stack_success
 from stack_bc.randomize import ColorRandomizer
 from stack_bc.executor import EEExecutor, IKFailure
 from stack_bc.gripper import WIDTH_CLOSED, WIDTH_OPEN
@@ -78,9 +78,10 @@ STEPS_PER_INFERENCE = 6   # --exec interp default: eval_real_robot.py's steps_pe
 
 
 def initial_layout(dataset_path, episode, model):
-    """(xy (N,2), yaw (N,), demo stack order, marker xy or None, episode rgba or None) of a
-    recorded episode's first tick. The marker is only reproduced when the live sim is a marker
-    world too."""
+    """(xy (N,2), yaw (N,), demo stack order, marker xy or None, episode rgba or None, obstacles
+    or None) of a recorded episode's first tick. The marker is only reproduced when the live sim
+    is a marker world too; obstacles (clutter.poses_from_qpos) only in the cluttered world, whose
+    datasets the sim must match (attrs clutter="on")."""
     root = zarr.open(os.path.expanduser(dataset_path), "r")
     ends = root["meta/episode_ends"][:]
     if not 0 <= episode < len(ends):
@@ -100,7 +101,14 @@ def initial_layout(dataset_path, episode, model):
         raise ValueError(f"{dataset_path} {'has' if marker_xy is not None else 'has no'} stack marker but the "
                          "running sim's world doesn't match (robot_mujoco.launch.py world:=...)")
     rgba = np.asarray(meta["episode_rgba"][episode]) if "episode_rgba" in meta else None
-    return np.array(xy), np.array(yaw), order, marker_xy, rgba
+    obstacles = None
+    if (root.attrs.get("clutter", "off") == "on") != has_clutter(model):
+        raise ValueError(f"{dataset_path} clutter={root.attrs.get('clutter', 'off')} but the running sim's world "
+                         f"{'is' if has_clutter(model) else 'is not'} the cluttered station")
+    if has_clutter(model):
+        from stack_bc.clutter import poses_from_qpos
+        obstacles = poses_from_qpos(model, qpos)
+    return np.array(xy), np.array(yaw), order, marker_xy, rgba, obstacles
 
 
 class PolicyClient:
@@ -123,9 +131,16 @@ class PolicyClient:
     def info(self):
         return self._call({"cmd": "info"})
 
-    def reset(self):
-        """Start-of-episode: clears the policy's recurrent state (LSTM-GMM); no-op for DP."""
-        self._call({"cmd": "reset"})
+    def reset(self, obstacles=None):
+        """Start-of-episode: clears the policy's recurrent state (LSTM-GMM); no-op for DP.
+        obstacles (env.Snapshot.obstacles, cluttered world): sent as boxes for the server's clearance
+        guidance (policy_server --guide clearance; ignored otherwise)."""
+        req = {"cmd": "reset"}
+        if obstacles:
+            from stack_bc.clutter import obstacle_boxes
+            req["guide"] = obstacle_boxes(obstacles)
+        self.last_guide = None
+        return self._call(req)
 
     def act(self, obs):
         # Image policies get a dict (uint8 frames + float proprio, see ObsHistory); low-dim a float array.
@@ -133,6 +148,7 @@ class PolicyClient:
         payload = {k: np.asarray(v) for k, v in obs.items()} if isinstance(obs, dict) else np.asarray(obs, np.float32)
         rep = self._call({"cmd": "act", "obs": payload})
         self.last_pred = rep.get("action_pred")
+        self.last_guide = rep.get("guide")    # clearance-guidance stats (None when unguided)
         return rep["action"], rep["latency_s"]
 
 
@@ -251,7 +267,7 @@ class ObsHistory:
 
 def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, marker_xy=None, colors=None,
             camera=None, front_camera=None, latency_comp=False, spline=False, interp=None,
-            steps_per_inference=None):
+            steps_per_inference=None, obstacles=None):
     """marker_xy: stack-location marker (marker world; success requires the tower on it).
     colors: (randomize.ColorRandomizer, rgba) applied after the reset.
     camera: camera.WristCamera, required for image policies (which start at task.SCAN_Q).
@@ -267,7 +283,7 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
     ex.move_joints(task.HOME_Q, 2.5)
     ex.set_width(WIDTH_OPEN, force=True)
     sim.sleep(2.8)
-    env.reset_world(xy, yaw, marker_xy)
+    env.reset_world(xy, yaw, marker_xy, obstacles=obstacles)
     if colors is not None:
         colors[0].apply(colors[1])
     sim.sleep(0.5)
@@ -280,9 +296,11 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
         interp.reset(snap.ee, sim.now())
     period = steps_per_inference or Ta
 
-    client.reset()
+    client.reset(snap.obstacles)
+    obstacles0 = snap.obstacles         # live poses after reset + scan move (None outside the cluttered world)
     history = ObsHistory(info, camera, front_camera)
     chunk, targets, latencies, dropped = None, None, [], []
+    guide_log = []      # per query: guidance stats (clearance-guided servers only)
     hold, reason, success = 0, "timeout", False
     t_start = t_next = sim.now()
     tick, query_tick = 0, 0
@@ -296,6 +314,8 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
             t_obs, query_tick = snap.stamp, tick
             chunk, lat = client.act(history.obs())
             latencies.append(lat)
+            if client.last_guide is not None:
+                guide_log.append(client.last_guide)
             try:
                 if interp is not None:
                     targets, n_drop = schedule_chunk(sim, interp, chunk, t_obs, t_start)
@@ -323,12 +343,32 @@ def rollout(sim, env, ex, client, info, xy, yaw, max_time, buf=None, log=print, 
             success, reason = True, "ok"
             break
         tick += 1
-    return dict(success=success, reason=reason, sim_time=sim.now() - t_start, ticks=tick,
+    disturb = None
+    if obstacles0 is not None:          # cluttered world: a moved or tilted obstacle fails the episode (as collect)
+        from stack_bc.clutter import disturbance, disturbed
+        obstacles1 = env.snapshot().obstacles
+        dp, dt = disturbance(obstacles0, obstacles1)
+        disturb = dict(moved=float(dp), tilt=float(dt), hit=bool(disturbed(obstacles0, obstacles1)))
+        if disturb["hit"]:
+            success, reason = False, f"obstacle disturbed (moved {dp * 100:.1f} cm, tilted {np.degrees(dt):.0f} deg); {reason}"
+    return dict(success=success, reason=reason, sim_time=sim.now() - t_start, ticks=tick, disturb=disturb,
                 latency_mean=float(np.mean(latencies)) if latencies else float("nan"),
                 latency_max=float(np.max(latencies)) if latencies else float("nan"),
                 final_cube_pos=env.snapshot().cube_pos, stale_images=history.stale,
                 dropped_mean=float(np.mean(dropped)) if dropped else None,
-                dropped_max=int(np.max(dropped)) if dropped else None)
+                dropped_max=int(np.max(dropped)) if dropped else None,
+                guide=guide_summary(guide_log))
+
+
+def guide_summary(log):
+    """Episode summary of the server's clearance-guidance stats (None when unguided)."""
+    if not log:
+        return None
+    fired = [g for g in log if g["fired"] > 0]
+    return dict(queries=len(log), fired=len(fired),
+                max_disp=max(g["max_disp"] for g in log),
+                min_clear=min(g["min_clear_final"] for g in log),
+                ms_mean=float(np.mean([g["ms"] for g in log])))
 
 
 def schedule_chunk(sim, ctrl, chunk, t_obs, t_start):
@@ -428,7 +468,8 @@ def main():
                               images=("wrist_rgb,front_rgb" if front_camera else "wrist_rgb") if camera else "none",
                               start="scan" if camera else "home",
                               depth="wrist_depth" if camera is not None and camera.depth else "none",
-                              station="dp" if env.has_station else "off")
+                              station="dp" if env.has_station else "off",
+                              clutter="on" if env.has_clutter else "off")
 
     interp = None
     if args.exec_mode == "interp":
@@ -438,7 +479,7 @@ def main():
     results = []
     randomizer = None
     for ep in args.episode:
-        xy, yaw, demo_order, marker_xy, rgba = initial_layout(args.dataset, ep, env.model)
+        xy, yaw, demo_order, marker_xy, rgba, obstacles = initial_layout(args.dataset, ep, env.model)
         if rgba is not None and randomizer is None:
             randomizer = ColorRandomizer(sim.node)
         buf = EpisodeBuffer(env.model) if writer else None
@@ -447,7 +488,7 @@ def main():
                       colors=(randomizer, rgba) if rgba is not None else None, camera=camera,
                       front_camera=front_camera, latency_comp=args.latency_comp,
                       spline=args.exec_mode == "spline", interp=interp,
-                      steps_per_inference=args.steps_per_inference)
+                      steps_per_inference=args.steps_per_inference, obstacles=obstacles)
         results.append(res)
         if writer and len(buf):
             extra_meta = {}
@@ -461,7 +502,12 @@ def main():
               f"policy latency mean {res['latency_mean'] * 1000:.0f} ms, max {res['latency_max'] * 1000:.0f} ms"
               + (f" | stale wrist frames {res['stale_images']}" if camera else "")
               + (f" | dropped {res['dropped_mean']:.2f} leading actions/chunk (max {res['dropped_max']})"
-                 if res["dropped_mean"] is not None else ""), flush=True)
+                 if res["dropped_mean"] is not None else "")
+              + (f" | guidance fired {res['guide']['fired']}/{res['guide']['queries']} queries, max shift "
+                 f"{res['guide']['max_disp'] * 1000:.1f} mm, min clearance {res['guide']['min_clear'] * 1000:.1f} mm, "
+                 f"{res['guide']['ms_mean']:.0f} ms/query" if res["guide"] else "")
+              + (f" | obstacles max moved {res['disturb']['moved'] * 1000:.1f} mm, tilt "
+                 f"{np.degrees(res['disturb']['tilt']):.1f} deg" if res["disturb"] else ""), flush=True)
         print("  final cube positions:", np.round(res["final_cube_pos"], 3).tolist(), flush=True)
     n_ok = sum(r["success"] for r in results)
     print(f"success {n_ok}/{len(results)}", flush=True)

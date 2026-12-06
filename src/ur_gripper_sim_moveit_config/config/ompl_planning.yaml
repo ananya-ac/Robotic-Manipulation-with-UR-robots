@@ -10,3 +10,72 @@ response_adapters:
   - default_planning_response_adapters/AddTimeOptimalParameterization
   - default_planning_response_adapters/ValidateSolution
   - default_planning_response_adapters/DisplayMotionPath
+
+# Planner configs (stack_bc multi-expert transits, notes/multi_expert.md). A planner_configs key
+# here stops MoveItConfigsBuilder from merging moveit_configs_utils' ompl_defaults.yaml, so only
+# the planners stack_bc uses are listed. An empty planner_id (every v2 demo / DAgger transit)
+# still gets MoveIt's built-in default, geometric::RRTConnect with default parameters - the same
+# planner and parameters as before this block existed.
+# AIT* / BIT* / EIT* are compiled into OMPL 1.7 but NOT registered by MoveIt 2.12's
+# ompl_interface (checked in libmoveit_ompl_interface.so), so the optimizing expert is RRT*.
+planner_configs:
+  RRTConnect:
+    type: geometric::RRTConnect
+    range: 0.0  # 0.0: set on setup()
+  RRTstar:
+    type: geometric::RRTstar
+    range: 0.0
+    goal_bias: 0.05
+    delay_collision_checking: 1
+  RRTstarPathLength:
+    # stack_bc's "rrtstar" expert: asymptotically optimal, joint-space path length. No cost
+    # threshold, so it refines for the request's whole planning_time (motion.TRANSIT_PROFILES).
+    type: geometric::RRTstar
+    range: 0.0
+    goal_bias: 0.05
+    delay_collision_checking: 1
+    optimization_objective: PathLengthOptimizationObjective
+  # clutter-scene planner candidates (data/eval/test_clutter_planners.py, notes/multi_expert.md 3).
+  # Values are moveit_configs_utils' ompl_defaults.yaml.
+  BiTRRT:
+    type: geometric::BiTRRT
+    range: 0.0
+    temp_change_factor: 0.1
+    init_temperature: 100
+    frountier_threshold: 0.0
+    frountier_node_ratio: 0.1
+    cost_threshold: 1e300
+    longest_valid_segment_fraction: 0.002   # as LazyPRMstar (cluttered station)
+  LazyPRMstar:
+    type: geometric::LazyPRMstar
+    # motion-check step as a fraction of the joint-space extent (MoveIt default 0.005 let paths
+    # skip the cluttered station's 3-5 cm padded posts / wall; ValidateSolution then rejected them)
+    longest_valid_segment_fraction: 0.002
+  BKPIECE:
+    type: geometric::BKPIECE
+    range: 0.0
+    border_fraction: 0.9
+    failed_expansion_score_factor: 0.5
+    min_valid_path_fraction: 0.5
+  AnytimePathShortening:
+    type: geometric::AnytimePathShortening
+    shortcut: 1
+    hybridize: 1
+    max_hybrid_paths: 24
+    num_planners: 4
+    planners: "RRTConnect,RRTConnect,RRTConnect,RRTConnect"  # OMPL class names; "" = one unknown planner (no solution)
+
+# A planner_id is only found if it is listed for the group (else MoveIt warns "Cannot find planning
+# configuration ... Will use defaults" and silently runs RRTConnect). No default_planner_config:
+# an empty planner_id keeps MoveIt's built-in RRTConnect default.
+ur_manipulator:
+  # BKPIECE / KPIECE need a projection (else "No projection evaluator specified")
+  projection_evaluator: joints(shoulder_pan_joint,shoulder_lift_joint)
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+    - RRTstarPathLength
+    - BiTRRT
+    - LazyPRMstar
+    - BKPIECE
+    - AnytimePathShortening
