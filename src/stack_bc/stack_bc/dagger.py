@@ -56,7 +56,7 @@ from stack_bc.camera import CAMERA_SETTLE, FRONT_IMAGE_TOPIC, WristCamera
 from stack_bc.collect import COMMAND_LEAD
 from stack_bc.env import StackEnv
 from stack_bc.evaluate import (DT, GRIPPER_THRESHOLD, STEPS_PER_INFERENCE, SUCCESS_HOLD_TICKS, ObsHistory,
-                               PolicyClient, any_order_success, schedule_chunk)
+                               PolicyClient, any_order_success, initial_layout, schedule_chunk)
 from stack_bc.executor import EEExecutor, IKFailure
 from stack_bc.expert import ExpertAbort, RecoveryExpert
 from stack_bc.expert_pool import BALANCE_BY, STAGE_KEYS, ExpertPool
@@ -116,12 +116,16 @@ class StreamStopped(RuntimeError):
     pass
 
 
-def reset_episode(sim, env, ex, motion, rng, colors, start_scan=True):
-    """collect.home_and_reset for a DAgger episode: home, fresh layout, colours, scan pose."""
+def reset_episode(sim, env, ex, motion, rng, colors, start_scan=True, layout=None):
+    """collect.home_and_reset for a DAgger episode: home, fresh layout, colours, scan pose.
+    layout: (xy, yaw, marker_xy, obstacles) of a recorded episode (--dataset) instead of a sampled one."""
     ex.move_joints(task.HOME_Q, 2.5)
     ex.set_width(WIDTH_OPEN, force=True)
     sim.sleep(2.8)
-    xy, yaw, marker_xy, obstacles = env.sample_scene(rng)   # obstacles: cluttered world only
+    if layout is not None:
+        xy, yaw, marker_xy, obstacles = layout
+    else:
+        xy, yaw, marker_xy, obstacles = env.sample_scene(rng)   # obstacles: cluttered world only
     env.reset_world(xy, yaw, marker_xy, obstacles=obstacles)
     if colors is not None:
         colors[0].apply(colors[1])
@@ -149,6 +153,7 @@ def run_episode(sim, env, ex, ctrl, teleop, scene, client, info, gate_cfg, marke
     names = list(experts)
     seg_expert, seg_costs, seg_stage, scoring_ticks, choices = {}, {}, {}, set(), []
     snap = env.snapshot()
+    obstacles0 = snap.obstacles         # cluttered world: a moved / tilted obstacle fails the episode (as evaluate)
     ex.sync(snap.q_arm, snap.ee)
     ctrl.reset(snap.ee, sim.now())
     teleop.reset(snap.ee)
@@ -218,6 +223,10 @@ def run_episode(sim, env, ex, ctrl, teleop, scene, client, info, gate_cfg, marke
                 worker.done.wait(5.0)
                 seg_status[seg], reason = False, "expert segment timeout"
                 break
+            if worker.done.is_set() and seg not in seg_status and worker.skipped and args.expert_only:
+                seg_status[seg] = False
+                reason = "no expert plans (expert-only)"
+                break
             if worker.done.is_set() and seg not in seg_status and worker.skipped:
                 seg_status[seg] = False           # nothing executed: no labels from this takeover
                 hand_backs += 1
@@ -274,6 +283,14 @@ def run_episode(sim, env, ex, ctrl, teleop, scene, client, info, gate_cfg, marke
     if worker is not None and not worker.done.is_set():
         teleop.error = StreamStopped("episode over")      # unblocks the worker's stream wait
         worker.done.wait(5.0)
+    disturb = None
+    if obstacles0 is not None:
+        obstacles1 = env.snapshot().obstacles
+        dp, dtilt = clutter.disturbance(obstacles0, obstacles1)
+        disturb = dict(moved=float(dp), tilt=float(dtilt), hit=bool(clutter.disturbed(obstacles0, obstacles1)))
+        if disturb["hit"] and success:
+            success, reason = False, (f"obstacle disturbed (moved {dp * 100:.1f} cm, "
+                                      f"tilted {np.degrees(dtilt):.0f} deg); {reason}")
     if seg >= 0 and seg not in seg_status:
         seg_status[seg] = True                            # cut by the episode's end: its labels are valid
     if worker is not None and seg >= 0 and seg not in seg_expert:   # single expert, or cut while scoring
@@ -300,6 +317,7 @@ def run_episode(sim, env, ex, ctrl, teleop, scene, client, info, gate_cfg, marke
                 key = (seg_expert[int(k)], seg_stage.get(int(k)))
                 label_counts[key] = label_counts.get(key, 0) + 1
     return arrays, dict(success=success, reason=reason, sim_time=sim.now() - t_start, ticks=len(buf),
+                        disturb=disturb,
                         label_counts=label_counts, hand_backs=hand_backs,
                         back_offs=sum(c.pre_lift is not None for c in choices),
                         experts_used=[seg_expert.get(k) for k in range(seg + 1)],
@@ -326,6 +344,11 @@ def main():
     parser.add_argument("--steps-per-inference", type=int, default=STEPS_PER_INFERENCE)
     parser.add_argument("--force-takeover-at", type=float, default=None)
     parser.add_argument("--expert-only", action="store_true")
+    parser.add_argument("--dataset", default=None,
+                        help="replay the initial layouts of these recorded episodes (evaluate.initial_layout) "
+                             "instead of sampling from --seed; with --episode")
+    parser.add_argument("--episode", type=int, nargs="+", default=None,
+                        help="episode indices in --dataset (sets --episodes)")
     parser.add_argument("--expert-pool", default="nominal",
                         help="comma-separated oracle.EXPERT_PROFILES names labelling the takeovers (expert_pool.py)")
     parser.add_argument("--select", default=None,
@@ -350,6 +373,10 @@ def main():
     args = parser.parse_args()
     if args.expert_only:
         args.segment = "finish"
+    if (args.dataset is None) != (args.episode is None):
+        parser.error("--dataset and --episode go together")
+    if args.dataset is not None:
+        args.episodes = len(args.episode)
     pool_names = [n.strip() for n in args.expert_pool.split(",") if n.strip()]
     args.select = args.select or f"fixed:{pool_names[0]}"
 
@@ -433,9 +460,18 @@ def main():
     codes = writer.root.attrs["gate_reasons"]
 
     totals = dict(ok=0, eps=0, iv=0, labelled=0, ticks=0)
-    for _ in range(args.episodes):
+    for k in range(args.episodes):
         t0 = time.time()
-        marker_xy = reset_episode(sim, env, ex, motion, np.random.default_rng(seed), (randomizer, rgba))
+        layout, ep_rgba = None, rgba
+        if args.dataset is not None:
+            ep = args.episode[k]
+            xy, yaw, _, rec_marker, rec_rgba, obstacles = initial_layout(args.dataset, ep, env.model)
+            layout = (xy, yaw, rec_marker, obstacles)
+            ep_rgba = rec_rgba if rec_rgba is not None else rgba
+            seed = ep                           # recorded as the episode's "seed": the --dataset index
+            print(f"episode {ep} of {args.dataset}", flush=True)
+        marker_xy = reset_episode(sim, env, ex, motion, np.random.default_rng(seed), (randomizer, ep_rgba),
+                                  layout=layout)
         try:
             arrays, res = run_episode(sim, env, ex, ctrl, teleop, scene, client, info, gate_cfg, marker_xy,
                                       camera, front_camera, args, pool=pool, seed=seed)
@@ -444,7 +480,7 @@ def main():
             writer.root.attrs["next_seed"] = seed + 1
             seed += 1
             continue
-        extra = dict(episode_target=np.asarray(marker_xy, dtype=np.float64), episode_rgba=rgba,
+        extra = dict(episode_target=np.asarray(marker_xy, dtype=np.float64), episode_rgba=ep_rgba,
                      episode_n_interventions=np.int64(res["n_interventions"]),
                      episode_expert_ticks=np.int64(res["expert_ticks"]),
                      episode_first_reason=np.int64(codes.index(res["first_reason"]) if res["first_reason"] else -1),
@@ -465,6 +501,8 @@ def main():
               f"{time.time() - t0:.0f}s wall | interventions {res['n_interventions']} (first: {res['first_reason']}) | "
               f"expert ticks {res['expert_ticks']}, labelled {res['labelled_ticks']}/{res['ticks']} | "
               f"stale frames {res['stale']} | latency {res['latency_mean'] * 1000:.0f} ms" +
+              (f" | obstacles max moved {res['disturb']['moved'] * 1000:.1f} mm, tilt "
+               f"{np.degrees(res['disturb']['tilt']):.1f} deg" if res['disturb'] else "") +
               (f" | experts {res['experts_used']}, scoring {res['score_ms']:.0f} ms wall, "
                f"{res['scoring_ticks']} unlabelled scoring ticks, back-offs {res['back_offs']}, "
                f"hand-backs {res['hand_backs']}" if pool is not None else ""), flush=True)
