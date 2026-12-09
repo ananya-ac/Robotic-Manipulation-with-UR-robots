@@ -1,0 +1,5 @@
+{
+  "_source": "collection logs, 2026-11-16: expert_300_station_v2.zarr.log (nominal, 313 attempts) and expert_150_station_fast.zarr.log (fast, 152 attempts). p = failures / sub-goal attempts (~3 picks + 3 places per attempt). nominal place: 12 retreat-LIN failures after the level-2 place (the 10 cm hover above the top cube hits the reach ceiling) / ~936; nominal pick: 1 OMPL transit / ~938. fast place: 1 OMPL transit to the marker + 1 IKFailure of unknown phase counted as place / ~453; fast pick: 0 / ~453.",
+  "nominal": {"pick": 0.0011, "place": 0.0128},
+  "fast": {"pick": 0.0, "place": 0.0044}
+}

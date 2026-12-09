@@ -1,0 +1,5 @@
+{
+  "_source": "collection logs, 2026-12-04 (expert_clutter_analysis.py): clutter_150_stomp.zarr.log (251 attempts) and clutter_200_lazyprmstar.zarr.log (253 attempts). p = non-timing failures at the stage / attempts that reached it; timing and unknown-phase failures excluded.",
+  "nominal_stomp": {"pick1": 0.0, "place1": 0.0044, "pick2": 0.0, "place2": 0.0354, "pick3": 0.0, "place3": 0.0826},
+  "nominal_lazyprmstar": {"pick1": 0.0, "place1": 0.0081, "pick2": 0.0163, "place2": 0.0539, "pick3": 0.0526, "place3": 0.0741}
+}
