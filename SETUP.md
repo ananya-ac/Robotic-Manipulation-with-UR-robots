@@ -49,7 +49,7 @@ declared anywhere rosdep sees, so they must be installed explicitly.
 ## 2. Workspace
 
 ```bash
-git clone -b mujoco-migration https://github.com/ananya-ac/Robotic-Manipulation-with-UR-robots.git ur_ws_jazzy
+git clone https://github.com/ananya-ac/Robotic-Manipulation-with-UR-robots.git ur_ws_jazzy
 cd ur_ws_jazzy
 vcs import src < dependencies.repos          # upstream cambel/ur3 + cartesian_controllers
 (cd src/ur_camera_sim/meshes && ./fetch_meshes.sh)

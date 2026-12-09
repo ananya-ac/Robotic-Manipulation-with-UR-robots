@@ -164,7 +164,7 @@ def warm_up_stomp(plan_transit, kin):
     scene on the first STOMP plan of the process and never refreshed: only the arm joints are updated
     later. If that first plan has the held cube attached, every later STOMP plan carries a phantom cube
     at the tip (picks near cubes time out); if not, STOMP never sees a held cube and carries are checked
-    only by the ValidateSolution adapter. The demos (clutter_150_stomp) were collected in the second
+    only by the ValidateSolution adapter. The demos (clutter_200_stomp) were collected in the second
     regime (an episode starts with a pick), so this pins every process to it. plan_transit(q0, T) plans
     one STOMP transit; failures are ignored (the static is set by the first cost evaluation)."""
     q0 = np.asarray(task.SCAN_Q, dtype=float)

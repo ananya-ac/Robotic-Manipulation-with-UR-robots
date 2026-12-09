@@ -22,7 +22,7 @@ zarr datasets written by `stack_bc.collect`:
 | `config/train_stack_station_image.yaml` | DP-paper station (front + wrist cameras): as `train_stack_wrist_image.yaml` with the paper's real Push-T Ta=6 |
 | `config/task/stack_station_image.yaml` | Station: front + wrist frames + proprio (dataset `~/data/stack_bc/station.zarr`; obs key `front` = `data/front_rgb`) |
 
-Environment setup (the `robodiff` conda env) is in the workspace's `SETUP.md`.
+Environment setup (the `robodiff` conda env) is in the Docker image (`docker/`), or see `SETUP.md` for a native install.
 
 ## Train
 
@@ -32,8 +32,8 @@ configs' `stack_dp.*` targets import:
 ```bash
 conda activate robodiff
 cd ~/diffusion_policy
-PYTHONPATH=~/ur_ws_jazzy/src/stack_bc/dp python train.py \
-  --config-dir=$HOME/ur_ws_jazzy/src/stack_bc/dp/config --config-name=train_stack_lowdim.yaml \
+PYTHONPATH=~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp python train.py \
+  --config-dir=$HOME/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp/config --config-name=train_stack_lowdim.yaml \
   task.dataset.zarr_path=$HOME/data/stack_bc/overfit.zarr task.dataset.val_ratio=0.0 \
   training.num_epochs=1000 hydra.run.dir=data/outputs/overfit_stack
 ```
@@ -50,8 +50,8 @@ one-step policy (To = 1, Ta = 1), and checkpoints are ranked by its GMM negative
 `scripts/offline_eval.py` instead.
 
 ```bash
-PYTHONPATH=~/ur_ws_jazzy/src/stack_bc/dp python train.py \
-  --config-dir=$HOME/ur_ws_jazzy/src/stack_bc/dp/config --config-name=train_lstm_gmm_stack_lowdim.yaml \
+PYTHONPATH=~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp python train.py \
+  --config-dir=$HOME/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp/config --config-name=train_lstm_gmm_stack_lowdim.yaml \
   task.dataset.zarr_path=$HOME/data/stack_bc/overfit.zarr task.dataset.val_ratio=0.0 \
   training.num_epochs=2000 hydra.run.dir=data/outputs/overfit_stack_lstm_gmm
 ```
@@ -70,8 +70,8 @@ world): every episode starts at the overview pose `task.SCAN_Q`, and each tick s
 Cube and marker poses are not inputs. The robodiff env needs `imagecodecs==2022.9.26` (SETUP.md).
 
 ```bash
-PYTHONPATH=~/ur_ws_jazzy/src/stack_bc/dp python train.py \
-  --config-dir=$HOME/ur_ws_jazzy/src/stack_bc/dp/config --config-name=train_stack_wrist_image.yaml \
+PYTHONPATH=~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp python train.py \
+  --config-dir=$HOME/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp/config --config-name=train_stack_wrist_image.yaml \
   task=stack_wrist_image task.dataset.zarr_path=$HOME/data/stack_bc/wrist.zarr \
   hydra.run.dir=data/outputs/wrist_overview
 # overview + context: task=stack_wrist_context_image, hydra.run.dir=data/outputs/wrist_context
@@ -81,8 +81,8 @@ DP-paper station (front + wrist cameras, recorded in `world:=dp_station_mujoco.x
 `collect --wrist-images --front-images`):
 
 ```bash
-PYTHONPATH=~/ur_ws_jazzy/src/stack_bc/dp python train.py \
-  --config-dir=$HOME/ur_ws_jazzy/src/stack_bc/dp/config --config-name=train_stack_station_image.yaml \
+PYTHONPATH=~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp python train.py \
+  --config-dir=$HOME/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp/config --config-name=train_stack_station_image.yaml \
   task.dataset.zarr_path=$HOME/data/stack_bc/station.zarr hydra.run.dir=data/outputs/station
 ```
 
@@ -119,8 +119,8 @@ function at training and serving time.
 
 ```bash
 for task in stack_wrist_rgbd stack_wrist_depth_late stack_wrist_depth_xattn; do
-  PYTHONPATH=~/ur_ws_jazzy/src/stack_bc/dp python train.py \
-    --config-dir=$HOME/ur_ws_jazzy/src/stack_bc/dp/config --config-name=train_stack_wrist_depth.yaml \
+  PYTHONPATH=~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp python train.py \
+    --config-dir=$HOME/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/dp/config --config-name=train_stack_wrist_depth.yaml \
     task=$task task.dataset.zarr_path=$HOME/data/stack_bc/wrist_depth.zarr hydra.run.dir=data/outputs/depth_$task
 done
 # reference without depth, same encoder normalization:
@@ -138,9 +138,9 @@ the 8 GB laptop only with a smaller U-Net, e.g. `"policy.down_dims=[256,512,1024
 actions and smoothness, with an optional per-episode plot:
 
 ```bash
-python ~/ur_ws_jazzy/src/stack_bc/scripts/offline_eval.py --dataset ~/data/stack_bc/overfit.zarr \
+python ~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/scripts/offline_eval.py --dataset ~/data/stack_bc/overfit.zarr \
   --ckpt DP=<dp run>/checkpoints/latest.ckpt --ckpt LSTM-GMM=<gmm run>/checkpoints/latest.ckpt \
-  --plot ~/ur_ws_jazzy/videos/offline_compare.png
+  --plot ~/data/videos/offline_compare.png
 ```
 
 ## Evaluate in the sim
@@ -151,10 +151,10 @@ Three terminals: the sim, the policy server (`robodiff` env), and the ROS-side c
 ros2 launch ur_bringup_sim robot_mujoco.launch.py rviz:=false
 
 conda activate robodiff
-python ~/ur_ws_jazzy/src/stack_bc/scripts/policy_server.py \
+python ~/ros2_ws/src/Robotic-Manipulation-with-UR-robots/src/stack_bc/scripts/policy_server.py \
   --ckpt ~/diffusion_policy/data/outputs/overfit_stack/checkpoints/latest.ckpt   # --inference-steps 16 (DDIM) default
 
-cd ~/ur_ws_jazzy && source install/setup.bash
+cd ~/ros2_ws && source install/setup.bash
 python3 -m stack_bc.evaluate --dataset ~/data/stack_bc/overfit.zarr --episode 0 1 2 [--record /tmp/rollout.zarr]
 ```
 
