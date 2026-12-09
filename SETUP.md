@@ -12,7 +12,9 @@ Three environments are involved, deliberately kept apart:
 | `~/venvs/ros-jazzy` venv, layered on a sourced ROS | 3.12 | MuJoCo tooling, `stack_bc` (collect, evaluate, replay), `tabletop_perception` node |
 | `robodiff` conda env | 3.10 | Diffusion Policy training + `policy_server.py` |
 
-Workspace packages on this branch (`mujoco-migration`):
+> The Docker image in [docker/](docker/README.md) automates everything below. Follow this file only for a native install.
+
+Workspace packages:
 
 | Package | Role |
 |---|---|

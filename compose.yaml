@@ -1,0 +1,67 @@
+# One-command environment for this repo:
+#   cp .env.example .env              # optional: DATA_DIR, UID/GID
+#   docker compose up -d --build      # build image + start dev container
+#   docker compose exec ros2 bash     # shell (repeat for more terminals)
+#   colcon build --symlink-install    # inside, from ~/ros2_ws
+#
+# Paper reproduction / CI image (source baked in, no bind mount):
+#   docker compose --profile repro build repro
+#   docker compose --profile repro run --rm repro
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  ipc: host          # large shared memory for PyTorch DataLoader workers
+  shm_size: 16gb
+  network_mode: host # ROS 2 DDS discovery
+  stdin_open: true
+  tty: true
+
+services:
+  ros2:
+    <<: *gpu
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: dev
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+    image: ur-stack-dp:${IMAGE_TAG:-dev}
+    container_name: ur_stack_dp
+    volumes:
+      # the repo itself, at the path the code and docs assume
+      - .:/home/ros/ros2_ws/src/Robotic-Manipulation-with-UR-robots
+      # colcon outputs in named volumes: off the (slow) Windows bind mount and out of the repo
+      - ws_build:/home/ros/ros2_ws/build
+      - ws_install:/home/ros/ros2_ws/install
+      - ws_log:/home/ros/ros2_ws/log
+      # datasets + training outputs
+      - ${DATA_DIR:-./data}:/home/ros/data
+      # pip / torch hub / HF caches
+      - ros_home_cache:/home/ros/.cache
+
+  repro:
+    <<: *gpu
+    profiles: [repro]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: repro
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+    image: ur-stack-dp:${IMAGE_TAG:-repro}
+    volumes:
+      - ${DATA_DIR:-./data}:/home/ros/data
+      - ros_home_cache:/home/ros/.cache
+
+volumes:
+  ws_build:
+  ws_install:
+  ws_log:
+  ros_home_cache:

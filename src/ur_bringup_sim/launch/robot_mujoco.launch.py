@@ -55,7 +55,7 @@ from launch_ros.substitutions import FindPackageShare
 # numpy, trimesh, pyyaml, lxml, pycollada, PyKDL, obj2mjcf) - see the "ROS/MuJoCo
 # venv setup" project memory for why this can't be the plain system python3 or
 # whatever venv happens to be active in the launching shell.
-MUJOCO_VENV = os.path.expanduser("~/venvs/ros-jazzy")
+MUJOCO_VENV = os.path.expanduser(os.environ.get("MUJOCO_VENV", "~/venvs/ros-jazzy"))
 
 
 def default_camera_fovy(world):

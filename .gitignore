@@ -7,9 +7,8 @@ log/
 src/ur_python_utilities/
 src/cartesian_controllers/
 
-# vendored D435 meshes (~45MB, largely un-decimated) - reproducible via
-# src/ur_camera_gz/meshes/fetch_meshes.sh
-src/ur_camera_gz/meshes/d435i/part_*/
+# vendored D435 meshes (src/ur_camera_sim/meshes/d435i/part_*, ~45MB) are committed on purpose
+# so a fresh clone builds without network access; fetch_meshes.sh can regenerate them.
 
 # python
 __pycache__/
@@ -29,3 +28,7 @@ notes/perception_stack_report.md
 
 # figures saved at the workspace root (e.g. perception renders) - local only
 /*.png
+
+# docker: local env overrides + default DATA_DIR (compose.yaml)
+.env
+data/

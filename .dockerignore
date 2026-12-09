@@ -1,0 +1,15 @@
+# Build context is the repo root. Keep it small and free of local state.
+.git/
+data/
+videos/
+notes/
+checkpoint_and_data_diffusion_policy/
+build/
+install/
+log/
+**/__pycache__/
+**/*.pyc
+# vendor clones: the image builds these from dependencies.repos
+src/ur_python_utilities/
+src/cartesian_controllers/
+.env

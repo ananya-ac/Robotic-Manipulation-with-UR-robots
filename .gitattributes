@@ -1,0 +1,11 @@
+# LF everywhere it matters inside the Linux container, regardless of the host checkout.
+*.sh       text eol=lf
+*.py       text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.xacro    text eol=lf
+*.launch.py text eol=lf
+Dockerfile text eol=lf
+*.repos    text eol=lf
+*.txt      text eol=lf
+*.stl      binary

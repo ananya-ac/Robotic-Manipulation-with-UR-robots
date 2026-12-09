@@ -1,7 +1,24 @@
 # Setup
 
+## Quick start (Docker, recommended)
+
+The repo includes the full environment: Ubuntu 24.04, CUDA 12.8, ROS 2 Jazzy, the MuJoCo/MoveIt stack, the `~/venvs/ros-jazzy` venv, the `robodiff` conda env and `diffusion_policy` at its pinned commit. Vendor packages from `dependencies.repos` are built into the image at `/opt/deps_ws`, so nothing outside this clone is needed.
+
+```bash
+git clone https://github.com/ananya-ac/Robotic-Manipulation-with-UR-robots.git
+cd Robotic-Manipulation-with-UR-robots
+cp .env.example .env               # optional: DATA_DIR, USER_UID/GID
+docker compose up -d --build       # build image + start the dev container
+docker compose exec ros2 bash      # shell; then, inside:
+colcon build --symlink-install     # from ~/ros2_ws, builds this repo's packages
+```
+
+Details are in [docker/README.md](docker/README.md): headless sim flags, RGB recording, the self-contained `repro` image, and Windows/WSL2 notes. Version pins are in `docker/` (`requirements-*.txt`, `apt-lock.txt`) and in `dependencies.repos`.
+
+## Native install
+
 For the MuJoCo simulation, `stack_bc` data collection, and Diffusion Policy training (extra apt
-packages, Python venv, conda env), follow [SETUP.md](SETUP.md). The steps below cover the base
+packages, Python venv, conda env) without Docker, follow [SETUP.md](SETUP.md). The steps below cover the base
 workspace and the Gazebo bringup.
 
 ## Third-party dependencies

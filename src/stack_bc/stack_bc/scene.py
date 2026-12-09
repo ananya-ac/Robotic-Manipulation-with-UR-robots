@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 
-MUJOCO_VENV = os.path.expanduser("~/venvs/ros-jazzy")
+MUJOCO_VENV = os.path.expanduser(os.environ.get("MUJOCO_VENV", "~/venvs/ros-jazzy"))
 DEFAULT_OUT = os.path.expanduser("~/.cache/stack_bc/scene")
 ROBOT_MJCF_FILENAME = "mujoco_description_formatted.xml"
 
